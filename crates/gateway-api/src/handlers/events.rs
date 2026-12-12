@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use crate::AppState;
 use gateway_events::subscription::CreateSubscriptionRequest;
 use gateway_events::types::EventType;
+use gateway_events::webhook::WebhookTarget;
 
 /// Query parameters for the SSE stream endpoint.
 #[derive(Debug, Deserialize)]
@@ -127,6 +128,12 @@ pub(crate) async fn create_subscription(
     }
 
     let sub = state.subscription_store.create(req).await;
+
+    // Start the delivery pump: the target subscribes to the bus (synchronously)
+    // and POSTs every matching event to `sub.url`.
+    state
+        .subscription_store
+        .start_delivery(&state.event_bus, WebhookTarget::from_subscription(&sub));
 
     tracing::info!(subscription_id = %sub.id, name = %sub.name, "webhook subscription created");
 
@@ -260,4 +267,125 @@ async fn handle_ws_socket(
     }
 
     tracing::debug!("WebSocket event stream closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    use super::*;
+    use crate::handlers::tests::{make_state, test_config};
+    use gateway_events::types::GatewayEvent;
+
+    /// Tiny HTTP sink that records every POST body it receives.
+    async fn start_collector() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let received_clone = received_clone.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).await.unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let content_length: usize = head
+                        .lines()
+                        .find(|l| l.to_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_length];
+                    if content_length > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    received_clone
+                        .lock()
+                        .await
+                        .push(String::from_utf8_lossy(&body).to_string());
+                    let mut stream = reader.into_inner();
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        (addr, received)
+    }
+
+    #[tokio::test]
+    async fn create_subscription_starts_delivery() {
+        let (addr, received) = start_collector().await;
+        let state = make_state(&test_config()).await;
+
+        let req = CreateSubscriptionRequest {
+            name: "api-wh".into(),
+            url: format!("http://{addr}/hook"),
+            events: vec!["CacheHit".into()],
+            auth_token: None,
+            max_retries: 1,
+        };
+
+        let (status, body) = create_subscription(Extension(state.clone()), Json(req))
+            .await
+            .expect("subscription should be created");
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body
+            .0
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("subscription id in response")
+            .to_string();
+        assert!(state.subscription_store.get(&id).await.is_some());
+
+        // Publish a matching event — the pump started above must consume it.
+        state.event_bus.publish(GatewayEvent::CacheHit {
+            request_id: "r1".into(),
+            key: "k".into(),
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let bodies = received.lock().await;
+        assert_eq!(
+            bodies.len(),
+            1,
+            "deliverer should be invoked for the new subscription"
+        );
+        assert!(bodies[0].contains("CacheHit"));
+    }
+
+    #[tokio::test]
+    async fn create_subscription_rejects_missing_fields() {
+        let state = make_state(&test_config()).await;
+        let req = CreateSubscriptionRequest {
+            name: String::new(),
+            url: String::new(),
+            events: vec![],
+            auth_token: None,
+            max_retries: 1,
+        };
+        let err = create_subscription(Extension(state), Json(req))
+            .await
+            .expect_err("empty name/url must be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
 }

@@ -1,7 +1,10 @@
 [package]
 name = "gateway-events"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Internal event bus system for the Tributary Gateway"
 
 [dependencies]
@@ -16,3 +19,6 @@ tracing.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true

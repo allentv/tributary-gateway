@@ -6,6 +6,8 @@ use gateway_core::cache::{CacheInstances, SessionCache};
 use gateway_core::governance::PolicyEngine;
 use gateway_core::hot_reload::Rebuildable;
 use gateway_core::middleware::{AuthValidator, ChatCache, CostMeter, KeyRateLimiter, ProviderRateLimiter};
+use gateway_events::subscription::CreateSubscriptionRequest;
+use gateway_events::webhook::WebhookTarget;
 use gateway_events::{EventBus, PluginManager, PluginRegistry, SubscriptionStore};
 
 use crate::AppState;
@@ -70,6 +72,38 @@ pub async fn start_config_watcher(
     });
 
     Ok((config_watcher, reload_handle))
+}
+
+/// Load `events.webhooks` from config into the subscription store and start
+/// background delivery for each webhook on `bus`.
+///
+/// `auth.token` becomes the bearer token; `auth.secret` (when non-empty)
+/// enables HMAC-SHA256 signing of every delivery via the
+/// `X-Gateway-Signature: sha256=<hex>` header.
+pub(crate) async fn seed_config_webhooks(config: &GatewayConfig, store: &SubscriptionStore, bus: &EventBus) {
+    for wh in &config.events.webhooks {
+        let req = CreateSubscriptionRequest {
+            name: wh.name.clone(),
+            url: wh.url.clone(),
+            events: wh.events.clone(),
+            auth_token: (!wh.auth.token.is_empty()).then(|| wh.auth.token.clone()),
+            // Config counts total delivery attempts; the deliverer runs one
+            // initial attempt plus `max_retries` retries.
+            max_retries: wh.retry.max_attempts.saturating_sub(1),
+        };
+        let sub = store.create(req).await;
+        let mut target = WebhookTarget::from_subscription(&sub);
+        if !wh.auth.secret.is_empty() {
+            target.signing_secret = Some(wh.auth.secret.clone());
+        }
+        store.start_delivery(bus, target);
+        tracing::info!(
+            subscription_id = %sub.id,
+            name = %sub.name,
+            url = %wh.url,
+            "webhook subscription loaded from config"
+        );
+    }
 }
 
 /// Initialize all gateway state from config: router, rate limiters, cache, storage.
@@ -280,6 +314,10 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
 
     // Initialize subscription store
     let subscription_store = Arc::new(SubscriptionStore::new());
+
+    // Load `events.webhooks` into the store and start delivery. The store is
+    // in-memory, so config webhooks are re-seeded on every startup.
+    seed_config_webhooks(config, &subscription_store, &event_bus).await;
 
     // ── Enterprise components (Phase 1) ────────────────────────────────
 
@@ -558,4 +596,151 @@ pub async fn start_tls(
 
     tracing::info!("TLS server shut down gracefully");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use gateway_config::schema::{WebhookAuthConfig, WebhookConfig, WebhookRetryConfig, WebhookTlsConfig};
+    use gateway_events::types::{EventType, GatewayEvent};
+    use gateway_events::webhook::sign_body;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+
+    use super::*;
+
+    /// A captured HTTP request (headers as received, plus the body).
+    struct ReceivedRequest {
+        head: String,
+        body: String,
+    }
+
+    impl ReceivedRequest {
+        fn header(&self, name: &str) -> Option<String> {
+            self.head.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_string())
+            })
+        }
+    }
+
+    /// Tiny HTTP sink that records every POST it receives.
+    async fn start_collector() -> (SocketAddr, Arc<Mutex<Vec<ReceivedRequest>>>) {
+        let received: Arc<Mutex<Vec<ReceivedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_clone = received.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let received_clone = received_clone.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut head = String::new();
+                    loop {
+                        let mut line = String::new();
+                        let n = reader.read_line(&mut line).await.unwrap_or(0);
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        head.push_str(&line);
+                    }
+                    let content_length: usize = head
+                        .lines()
+                        .find(|l| l.to_lowercase().starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; content_length];
+                    if content_length > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    received_clone.lock().await.push(ReceivedRequest {
+                        head,
+                        body: String::from_utf8_lossy(&body).to_string(),
+                    });
+                    let mut stream = reader.into_inner();
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+
+        (addr, received)
+    }
+
+    #[tokio::test]
+    async fn config_webhooks_loaded_at_init_and_delivering() {
+        let (addr, received) = start_collector().await;
+
+        let mut config = crate::handlers::tests::test_config();
+        config.events.webhooks.push(WebhookConfig {
+            name: "config-wh".into(),
+            url: format!("http://{addr}/hook"),
+            events: vec!["CacheHit".into()],
+            auth: WebhookAuthConfig {
+                auth_type: "bearer".into(),
+                token: "tok-abc".into(),
+                secret: "s3cr3t".into(),
+            },
+            retry: WebhookRetryConfig {
+                max_attempts: 3,
+                backoff: "exponential".into(),
+            },
+            tls: WebhookTlsConfig::default(),
+        });
+
+        let store = SubscriptionStore::new();
+        let bus = EventBus::new(16);
+        seed_config_webhooks(&config, &store, &bus).await;
+
+        // Config webhook is loaded into the subscription store.
+        let subs = store.list().await;
+        assert_eq!(subs.len(), 1, "config webhook should be stored");
+        assert_eq!(subs[0].name, "config-wh");
+        assert_eq!(subs[0].url, format!("http://{addr}/hook"));
+        assert_eq!(subs[0].events, vec![EventType::CacheHit]);
+        // 3 total attempts = 1 initial + 2 retries.
+        assert_eq!(subs[0].max_retries, 2);
+        assert_eq!(subs[0].auth_token.as_deref(), Some("tok-abc"));
+
+        // Publish — the seeded delivery pump must consume it and POST.
+        bus.publish(GatewayEvent::CacheHit {
+            request_id: "r1".into(),
+            key: "k".into(),
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let requests = received.lock().await;
+        assert_eq!(requests.len(), 1, "seeded webhook should deliver");
+        assert!(requests[0].body.contains("CacheHit"));
+        assert_eq!(
+            requests[0].header("Authorization").as_deref(),
+            Some("Bearer tok-abc"),
+            "config auth.token should be sent as bearer auth"
+        );
+        let sig = requests[0]
+            .header("X-Gateway-Signature")
+            .expect("config auth.secret should enable HMAC signing");
+        assert_eq!(sig, sign_body("s3cr3t", &requests[0].body));
+    }
+
+    #[tokio::test]
+    async fn no_config_webhooks_means_no_subscriptions() {
+        let config = crate::handlers::tests::test_config();
+        let store = SubscriptionStore::new();
+        let bus = EventBus::new(16);
+        seed_config_webhooks(&config, &store, &bus).await;
+        assert_eq!(store.count().await, 0);
+        assert_eq!(bus.subscriber_count(), 0, "no delivery tasks started");
+    }
 }

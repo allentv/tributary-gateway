@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
+use crate::bus::EventBus;
 use crate::types::EventType;
+use crate::webhook::{WebhookDeliverer, WebhookTarget};
 
 #[cfg(test)]
 mod tests;
@@ -43,15 +45,32 @@ pub struct CreateSubscriptionRequest {
 }
 
 /// In-memory store for webhook subscriptions.
+///
+/// Known limitation (tracked): subscriptions are process-local. Config-seeded
+/// subscriptions are re-created on every startup, but subscriptions created at
+/// runtime via the API are lost on restart — the store stays in-memory until
+/// persistent storage for them lands.
 pub struct SubscriptionStore {
     subscriptions: RwLock<HashMap<String, Subscription>>,
+    /// Shared deliverer used to POST events for targets in this store.
+    deliverer: WebhookDeliverer,
 }
 
 impl SubscriptionStore {
     pub fn new() -> Self {
         Self {
             subscriptions: RwLock::new(HashMap::new()),
+            deliverer: WebhookDeliverer::new(),
         }
+    }
+
+    /// Starts background delivery of matching events to `target`'s URL.
+    ///
+    /// The store owns the [`WebhookDeliverer`] so handlers and startup wiring
+    /// can start delivery without threading a deliverer through app state.
+    /// The bus subscription is created before this call returns.
+    pub fn start_delivery(&self, bus: &EventBus, target: WebhookTarget) -> tokio::task::JoinHandle<()> {
+        self.deliverer.start_delivery(bus, target)
     }
 
     /// Creates a new subscription and returns its ID.

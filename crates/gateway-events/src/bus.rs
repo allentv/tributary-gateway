@@ -48,14 +48,20 @@ impl EventBus {
     /// Returns a [`FilteredSubscriber`] that only yields events matching the
     /// given set of [`EventType`]s. Unmatched events are silently skipped.
     pub fn subscribe_filtered(&self, event_types: HashSet<EventType>) -> FilteredSubscriber {
+        self.subscribe_matching(Some(event_types))
+    }
+
+    /// Returns a [`FilteredSubscriber`] over every event when `filter` is
+    /// `None`, or only events whose type is in the set otherwise.
+    pub fn subscribe_matching(&self, filter: Option<HashSet<EventType>>) -> FilteredSubscriber {
         tracing::trace!(
             subscribers = self.subscriber_count() + 1,
-            ?event_types,
+            ?filter,
             "new filtered subscriber"
         );
         FilteredSubscriber {
             rx: self.sender.subscribe(),
-            event_types,
+            event_types: filter,
         }
     }
 
@@ -65,14 +71,15 @@ impl EventBus {
     }
 }
 
-/// A subscriber that only yields events matching a set of [`EventType`]s.
+/// A subscriber that yields events matching a set of [`EventType`]s, or every
+/// event when created with a `None` filter.
 ///
-/// Created by [`EventBus::subscribe_filtered`]. Events whose
-/// [`event_type()`](GatewayEvent::event_type) is not in the filter set are
-/// silently consumed and dropped.
+/// Created by [`EventBus::subscribe_filtered`] / [`EventBus::subscribe_matching`].
+/// Events not matching the filter are silently consumed and dropped.
 pub struct FilteredSubscriber {
     rx: broadcast::Receiver<GatewayEvent>,
-    event_types: HashSet<EventType>,
+    /// `None` yields every event; `Some(set)` yields only matching events.
+    event_types: Option<HashSet<EventType>>,
 }
 
 impl FilteredSubscriber {
@@ -82,7 +89,14 @@ impl FilteredSubscriber {
     pub async fn recv(&mut self) -> Option<GatewayEvent> {
         loop {
             match self.rx.recv().await {
-                Ok(event) if self.event_types.contains(&event.event_type()) => return Some(event),
+                Ok(event)
+                    if self
+                        .event_types
+                        .as_ref()
+                        .is_none_or(|types| types.contains(&event.event_type())) =>
+                {
+                    return Some(event);
+                }
                 Ok(_) => continue, // unmatched event — skip
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::warn!(skipped = n, "filtered subscriber lagged");

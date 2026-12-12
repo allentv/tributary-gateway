@@ -117,3 +117,20 @@ async fn filtered_subscriber_multiple_types() {
     assert_eq!(e1.event_type(), EventType::CacheHit);
     assert_eq!(e2.event_type(), EventType::RateLimitExceeded);
 }
+
+#[tokio::test]
+async fn unfiltered_subscriber_receives_every_event() {
+    let bus = EventBus::new(16);
+    let mut sub = bus.subscribe_matching(None);
+
+    bus.publish(GatewayEvent::CacheMiss {
+        request_id: "r1".into(),
+        key: "k".into(),
+    });
+    bus.publish(sample_event());
+
+    let e1 = sub.recv().await.expect("first event");
+    let e2 = sub.recv().await.expect("second event");
+    assert_eq!(e1.event_type(), EventType::CacheMiss);
+    assert_eq!(e2.event_type(), EventType::CacheHit);
+}
