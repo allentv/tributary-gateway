@@ -1,7 +1,10 @@
 [package]
 name = "gateway-config"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Configuration schemas and validation for the Tributary Gateway"
 
 [dependencies]

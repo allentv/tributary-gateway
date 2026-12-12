@@ -1,7 +1,10 @@
 [package]
 name = "mock-provider"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 description = "Mock OpenAI-compatible provider for benchmarking the AI gateway"
 
 [[bin]]

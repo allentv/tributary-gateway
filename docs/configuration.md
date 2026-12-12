@@ -90,8 +90,8 @@ metering:
     - cost_estimate
 
 auth:
-  api_keys: []            # Accepted keys; empty = open mode (default: [])
-  required: false         # Reject requests without a key (default: false)
+  api_keys: []            # Static API keys (default: []); an empty list does NOT disable auth
+  required: false         # Reject requests without a valid credential (schema default: false; config/default.yaml ships true)
   rate_limit:             # Optional per-key rate limiting
     requests_per_minute: 60
 ```
@@ -171,13 +171,13 @@ A map of provider name → `ProviderConfig`. Adding a provider here does the fol
 
 | Field        | Type                           | Default | Description |
 |--------------|--------------------------------|---------|-------------|
-| `api_keys`   | `string[]`                     | `[]`    | Accepted API keys for incoming requests. **Empty = open mode** (any key accepted). |
-| `required`   | `bool`                         | `false` | Reject requests without a key when `true`. |
+| `api_keys`   | `string[]`                     | `[]`    | Static API keys for incoming requests (imported into the key store on first start). An empty list means *no static keys* — it does **not** mean "any key accepted"; presented keys are validated against configured/database keys and rejected with `401` when unknown. |
+| `required`   | `bool`                         | `false` | Reject requests without a valid credential when `true`. `config/default.yaml` ships `true` (fail closed — unauthenticated requests get `401`); the schema default is `false` (open mode: requests with no `Authorization` header pass). |
 | `rate_limit` | `RateLimitConfig` (optional)   | `None`  | Optional per-key request rate limit. |
 
 ## Provided config files
 
-- **`config/default.yaml`** — the config loaded by default by both `gateway-api` and `gateway-cli status`. Contains `openai` and `anthropic` providers, default routing to `openai` with `anthropic` fallback, caching enabled, and telemetry/metering/auth disabled (open mode).
+- **`config/default.yaml`** — the config loaded by default by both `gateway-api` and `gateway-cli status`. Contains `openai` and `anthropic` providers, default routing to `openai` with `anthropic` fallback, caching enabled, telemetry/metering disabled, and auth **failing closed** (`auth.required: true` — unauthenticated requests get `401`).
 - **`config/example.yaml`** — a fully commented reference demonstrating every option, including `google` and a commented-out custom OpenAI-compatible (Ollama-style) provider.
 
 ## CLI

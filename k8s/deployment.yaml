@@ -16,7 +16,7 @@ spec:
     spec:
       containers:
         - name: ai-gateway
-          image: ghcr.io/yourorg/ai-gateway:latest
+          image: ghcr.io/allentv/ai-gateway:latest
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

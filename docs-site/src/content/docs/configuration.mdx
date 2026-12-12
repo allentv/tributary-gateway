@@ -91,13 +91,13 @@ cache:
 auth:
   api_keys:
     - "sk-my-secret-key"
-  required: false
+  required: true
 ```
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `api_keys` | list | `[]` | Valid API keys. Empty = open mode: requests without a key are accepted; unknown keys are rejected with 401 |
-| `required` | boolean | `false` | Reject requests without a valid key |
+| `api_keys` | list | `[]` | Static API keys. An empty list means no static keys — it does not disable auth; unknown keys are rejected with `401`. |
+| `required` | boolean | `false` | Reject requests without a valid credential. The schema default is `false`, but the shipped `config/default.yaml` sets `true` (fail closed: unauthenticated requests get `401`). |
 
 ## Telemetry
 

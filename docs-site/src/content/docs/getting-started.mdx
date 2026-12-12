@@ -1,14 +1,14 @@
 ---
 title: Quick Start
-description: Get the Tributary Gateway running in 5 minutes
+description: Get the Tributary Gateway running with Docker Compose
 ---
 
-Get the gateway running locally with Docker in under 5 minutes.
+Get the gateway running locally with Docker Compose. The first start builds the image from scratch, which can take **10–20 minutes** on a cold cache; subsequent starts are much faster.
 
 ## Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose
-- An API key from at least one provider (OpenAI, Anthropic, etc.)
+- An API key for **every provider block you keep in the config** — validation requires a non-empty key for each configured provider (the shipped `config/default.yaml` has `openai` and `anthropic`). If you only use one provider, remove the provider blocks you don't need.
 
 ## 1. Clone and configure
 
@@ -16,7 +16,15 @@ Get the gateway running locally with Docker in under 5 minutes.
 git clone https://github.com/allentv/tributary-gateway.git
 cd tributary-gateway
 cp .env.example .env
-# Edit .env and add your API keys
+```
+
+Then edit `.env`:
+
+- Set your provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, …) — or delete the provider blocks you don't use from `config/default.yaml`.
+- Set `GATEWAY_JWT_SECRET` — both Compose and the gateway refuse to start without a real secret. Generate one with:
+
+```bash
+openssl rand -hex 32
 ```
 
 ## 2. Start with Docker Compose
@@ -37,13 +45,30 @@ curl http://localhost:8080/health
 # {"service":"tributary-gateway","status":"ok","version":"0.1.0"}
 ```
 
-## 4. Make your first request
+## 4. Get a credential
 
-The default configuration runs in open mode — no authentication header needed:
+The gateway **fails closed** by default (`auth.required: true`) — requests without a valid credential get `401`. Only `/health`, `/ready`, login, and the static `/ui` files are public.
+
+On the very first run (empty user store) the gateway prints a bootstrap admin password **once**:
+
+```bash
+docker compose logs gateway | grep -A3 '\[bootstrap\]'
+# [bootstrap]   user:     admin@tributaryproxy.com
+# [bootstrap]   password: <24-char random password>
+```
+
+Log in with it at `http://localhost:8080/ui` and create an API key under Key Management (or `POST /v1/auth/login` + `POST /v1/keys`), then export it:
+
+```bash
+export GATEWAY_API_KEY=gw_...   # the key you just created
+```
+
+## 5. Make your first request
 
 ```bash
 curl -X POST http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -d '{
     "model": "gpt-4o",
     "messages": [{"role": "user", "content": "Hello!"}],
@@ -51,14 +76,14 @@ curl -X POST http://localhost:8080/v1/chat/completions \
   }'
 ```
 
-## 5. List available models
+## 6. List available models
 
 ```bash
-curl http://localhost:8080/v1/models
+curl http://localhost:8080/v1/models -H "Authorization: Bearer $GATEWAY_API_KEY"
 ```
 
 ## Next steps
 
-- [Configuration](/configuration) — customize providers, routing, caching, and more
-- [API Reference](/api-reference) — all available endpoints
-- [Deployment](/deployment) — production deployment options
+- [Configuration](/tributary-gateway/configuration) — customize providers, routing, caching, and more
+- [API Reference](/tributary-gateway/api-reference) — all available endpoints
+- [Deployment](/tributary-gateway/deployment) — production deployment options

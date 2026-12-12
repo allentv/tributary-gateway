@@ -9,6 +9,12 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/allentv/tributary-gateway"
+rust-version = "1.96"
+
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["macros", "ws"] }

@@ -11,10 +11,11 @@ The server binds to `${server.host}:${server.port}` from the loaded configuratio
 | Method | Path | Description | Status |
 |--------|------|-------------|--------|
 | `GET`  | `/health` | Liveness probe; returns status JSON with no external dependencies | `200` |
+| `GET`  | `/ready` | Readiness probe; `200` when all configured providers are reachable, `503` otherwise | `200`, `503` |
 | `POST` | `/v1/chat/completions` | Chat completions (OpenAI-compatible), non-streaming and SSE streaming | `200`, errors mapped per table below |
 | `GET`  | `/v1/models` | List of available models across all providers | `200` |
 
-> **Readiness probe (`GET /ready`)**: required by the [production-readiness spec](../openspec/specs/production-readiness/spec.md) to return `200 OK` when providers are reachable and `503 Service Unavailable` when unreachable. The endpoint is **not yet wired** into the axum router (see implementation status in [README.md](../README.md)); only `/health`, `/v1/chat/completions`, and `/v1/models` are currently registered.
+> **Scope of this table**: these are the core endpoints. The axum router registers **~40 routes** in total (`crates/gateway-api/src/router.rs`), including the management endpoints listed in [README.md](../README.md#management-endpoints) — users, API keys, invitations, usage stats, providers CRUD, audit log, SSO/SAML, event subscriptions/streaming, MCP gateway, cache stats, and the embedded web UI at `/ui`.
 
 ## `GET /health`
 
@@ -180,9 +181,9 @@ data: {"error": {"message": "<error detail>"}}
 
 Requests may be authenticated with an `Authorization: Bearer <key>` header.
 
-- Configured API keys are listed in `auth.api_keys`. The empty list means **open mode**: any key is accepted.
-- When `auth.required` is `true`, a missing or invalid key is rejected with `401 Unauthorized` (`GatewayError::Authentication`, `authentication_error`).
-- When `auth.required` is `false`, a missing key is allowed.
+- Static API keys are listed in `auth.api_keys` and imported into the key store on first start (when the database is empty). UI-created keys (`POST /v1/keys`) and session JWTs from `POST /v1/auth/login` are also accepted. The shipped `config/default.yaml` sets `auth.api_keys: []`, so credentials come from the bootstrap admin login (printed once on first run) + key creation — see [README.md](../README.md#authentication-fails-closed).
+- When `auth.required` is `true` (**the shipped default**), a missing or invalid credential is rejected with `401 Unauthorized` (`GatewayError::Authentication`, `authentication_error`) — the gateway fails closed.
+- When `auth.required` is `false` (the schema default), requests **without** an `Authorization` header are allowed; a presented key that doesn't match any configured or database key is still rejected with `401`.
 
 The [authentication spec](../openspec/specs/authentication/spec.md) defines these scenarios (valid key accepted, invalid/missing key rejected when required, open mode with empty key list).
 

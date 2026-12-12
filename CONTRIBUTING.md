@@ -10,7 +10,8 @@ Be respectful and constructive. This project is built collaboratively — review
 
 ### Prerequisites
 
-- **Rust 1.96+** (edition 2021) — install via [rustup](https://rustup.rs/)
+- **Rust 1.96+** (edition 2024) — install via [rustup](https://rustup.rs/). CI pins `1.96.0`; the dev toolchain in `.mise.toml` is `1.98`, so any 1.96+ toolchain works.
+- **Node.js 24+ and pnpm** — required to build the embedded web UI (`cd crates/gateway-api/src/ui && pnpm install --frozen-lockfile && pnpm build`); `src/ui/dist/` is gitignored, so a fresh clone must build it before `cargo build`.
 - [mise](https://mise.jdx.dev/) (optional but recommended) — the repo pins the toolchain and defines convenient tasks in `.mise.toml`
 
 ### Project layout
@@ -53,12 +54,12 @@ Follow the code style and conventions in [AGENTS.md](AGENTS.md):
 
 ### 3. Test
 
-Tests MUST live in **separate `tests.rs` files** — never inline `#[cfg(test)] mod tests { ... }` blocks in source files:
+Tests live in inline `#[cfg(test)] mod tests { ... }` blocks at the bottom of the source file they exercise (see [AGENTS.md](AGENTS.md) — this is the repo convention):
 
-- For a single file `foo.rs`, convert it to `foo/mod.rs` + `foo/tests.rs`.
-- For an existing module directory `bar/mod.rs`, add `bar/tests.rs`.
-- Reference the test module with `#[cfg(test)] mod tests;` at the bottom of the source file.
-- The test file uses `use super::*;` to import the parent module.
+- Import the code under test with `use super::*;`.
+- Shared test helpers go inside the same `#[cfg(test)] mod tests` block.
+- If a test module exceeds ~400 lines, split it into sub-modules within the same inline block.
+- Exception: a few shared modules already use `foo/mod.rs` + `foo/tests.rs`; follow whichever pattern the module you're editing already uses.
 
 ```bash
 # All workspace tests
@@ -151,4 +152,4 @@ GitHub Actions runs on push to `main`/`develop` and on pull requests: build, tes
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+This project is licensed under the Apache License 2.0 — see the [LICENSE](LICENSE) file for details.

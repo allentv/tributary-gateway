@@ -10,7 +10,7 @@ A high-throughput, low-latency proxy for AI provider APIs. Your application talk
 - **Cost metering** — track token usage and estimated cost per request, key, and provider (per-key usage recording currently covers non-streaming responses)
 - **Response caching** — deduplicate identical requests with configurable TTL (memory or Redis)
 - **Event system** — async event bus with filtered subscriptions, webhook delivery, and priority-based plugin dispatch
-- **Plugin system** — built-in plugins for alerting, audit logging, cache warming, header injection, metrics export, and provider health monitoring
+- **Plugin system** — event-bus plugins for alerting, audit logging, and provider health monitoring; `cache-warmer` (no-op), `header-injection` (debug logging only), and `metrics-exporter` (logs at shutdown) are registered placeholder plugins that demonstrate the plugin lifecycle
 - **User & API key management** — JWT authentication, user store, API key lifecycle, SSO merge, invitation flows
 - **Config** — declarative YAML/TOML configuration with `${ENV_VAR}` substitution and schema validation
 - **Observability** — tracing, OpenTelemetry metrics, and OTLP export
@@ -33,7 +33,20 @@ A Cargo workspace with six crates, each with a clear responsibility:
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) 1.96+ (edition 2024), including Cargo
+- [Rust](https://www.rust-lang.org/tools/install) **1.96+** (edition 2024), including Cargo — CI pins `1.96.0`; local dev via [mise](https://mise.jdx.dev/) uses `1.98` (see `.mise.toml`)
+- [Node.js](https://nodejs.org/) **24+** and [pnpm](https://pnpm.io/) — required to build the embedded web UI
+- At least one provider API key (OpenAI, Anthropic, …) and a value for `GATEWAY_JWT_SECRET` (see below)
+
+### Build the web UI (required on a fresh clone)
+
+`gateway-api` embeds its UI at compile time with `rust-embed` (`#[folder = "src/ui/dist/"]`), and `src/ui/dist/` is gitignored. On a fresh clone `cargo build` **fails** until the dist bundle exists, so build it first:
+
+```bash
+cd crates/gateway-api/src/ui
+pnpm install --frozen-lockfile
+pnpm build
+cd ../../..
+```
 
 ### Build & Test
 
@@ -44,12 +57,47 @@ cargo clippy --workspace
 cargo fmt
 ```
 
+### Environment variables
+
+The gateway **refuses to start** without these: the shipped `config/default.yaml` substitutes `${VAR}` values, and startup aborts if `GATEWAY_JWT_SECRET` is unset or still the known placeholder.
+
+```bash
+export OPENAI_API_KEY=sk-...       # your provider key(s)
+export ANTHROPIC_API_KEY=sk-ant-...
+export GATEWAY_JWT_SECRET=$(openssl rand -hex 32)
+```
+
+Validation requires **every provider block in the loaded config to have a non-empty key** — if you don't use a provider, remove its block from the config.
+
 ### Run
 
 ```bash
 cargo run --bin gateway-api   # start the API server
 cargo run --bin gateway-cli    # CLI config/status tools
 ```
+
+### Authentication (fails closed)
+
+With the shipped default config (`auth.required: true`), any request without a valid credential — an API key or a session JWT — gets **`401 Unauthorized`**. Only `/health`, `/ready`, `/v1/auth/login`, SSO/invitation endpoints, and the static `/ui` files are public.
+
+To get a credential:
+
+1. **First run only:** if the user store is empty, the gateway mints an admin account and prints it **once** on stdout:
+   ```
+   [bootstrap] first run — admin credentials (shown once):
+   [bootstrap]   user:     admin@tributaryproxy.com
+   [bootstrap]   password: <24-char random password>
+   ```
+   (With Docker, read it from `docker compose logs gateway` before it scrolls away.)
+2. Log in at **http://localhost:8080/ui** (or `POST /v1/auth/login`) with those credentials.
+3. Create an API key in the UI (Key Management) or via `POST /v1/keys`, then send it as `Authorization: Bearer <key>`.
+
+### Install prebuilt artifacts
+
+You don't have to build from source:
+
+- **Container image:** `docker pull ghcr.io/allentv/ai-gateway` — multi-arch (amd64/arm64) image published to GHCR on every `v*` tag (`latest`, `v<version>`, and `sha-<short>` tags; see `.github/workflows/release.yml`).
+- **Release binaries:** each GitHub Release ships standalone `gateway-api` binaries — `gateway-api-linux-amd64`, `gateway-api-linux-arm64`, `gateway-api-macos-amd64`, `gateway-api-macos-arm64`.
 
 ## Configuration
 
@@ -117,6 +165,19 @@ telemetry:
 
 Response includes the generated content plus token usage. Set `"stream": true` to receive Server-Sent Events.
 
+First request (auth is required by default — see [Authentication](#authentication-fails-closed)):
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  -d '{
+    "model": "gpt-4",
+    "messages": [{"role": "user", "content": "Hello, world!"}],
+    "max_tokens": 128
+  }'
+```
+
 ### Health & Readiness
 
 ```
@@ -142,6 +203,12 @@ GET    /events/subscriptions   # List event subscriptions
 POST   /events/subscribe       # Create event subscription
 DELETE /events/subscribe/:id   # Remove event subscription
 ```
+
+These are a subset of the ~40 routes the axum router registers — see `crates/gateway-api/src/router.rs` for the full list (providers CRUD, audit log, SSO/SAML, MCP gateway, error stats, cache stats, and more).
+
+### Web UI
+
+The server serves an embedded web playground at **http://localhost:8080/ui** (routes `/ui` and `/ui/*path`): chat against providers, manage API keys, and administer users. Log in with the bootstrap admin credentials from the first run.
 
 ### Errors
 
