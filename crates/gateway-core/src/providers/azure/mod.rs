@@ -8,7 +8,10 @@ use tracing::instrument;
 
 use crate::error::GatewayError;
 use crate::providers::traits::Provider;
-use crate::types::{ChatChunk, ChatRequest, ChatResponse, Delta, Message, Role, TokenUsage};
+use crate::types::{
+    ChatChunk, ChatRequest, ChatResponse, Delta, Message, Role, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
+    ToolDefinition,
+};
 
 const AZURE_MODELS: &[&str] = &[
     "gpt-4o",
@@ -28,6 +31,12 @@ struct AzureOpenAiRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
+    /// OpenAI's wire shape — forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ToolDefinition>>,
+    /// OpenAI's wire shape — forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ToolChoice>,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +45,10 @@ struct AzureOpenAiMessage {
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 /// Azure OpenAI API response format (same as OpenAI's)
@@ -57,6 +70,8 @@ struct AzureOpenAiChoice {
 #[derive(Debug, Deserialize)]
 struct AzureOpenAiResponseMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +101,8 @@ struct AzureOpenAiStreamChoice {
 struct AzureOpenAiStreamDelta {
     role: Option<String>,
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 /// Default request timeout for Azure OpenAI API calls (30 seconds)
@@ -143,6 +160,77 @@ impl AzureOpenAiProvider {
                 },
                 content: m.content.clone(),
                 name: m.name.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_calls: m.tool_calls.clone(),
+            })
+            .collect()
+    }
+
+    /// Build the upstream payload; Azure speaks OpenAI's wire format, so
+    /// `tools`/`tool_choice` pass through untouched.
+    fn build_request(request: &ChatRequest, stream: bool) -> AzureOpenAiRequest {
+        AzureOpenAiRequest {
+            model: request.model.clone(),
+            messages: Self::convert_messages(&request.messages),
+            max_tokens: request.max_tokens,
+            temperature: request.temperature,
+            stream,
+            tools: request.tools.clone(),
+            tool_choice: request.tool_choice.clone(),
+        }
+    }
+
+    /// Translate a parsed upstream response into [`ChatResponse`], keeping the
+    /// provider's `finish_reason` and any tool calls verbatim.
+    fn to_chat_response(&self, azure_response: AzureOpenAiResponse) -> ChatResponse {
+        let choice = azure_response.choices.first();
+        let content = choice
+            .and_then(|c| c.message.content.clone())
+            .unwrap_or_default();
+        let tool_calls = choice.and_then(|c| c.message.tool_calls.clone());
+        let finish_reason = choice.and_then(|c| c.finish_reason.clone());
+
+        let usage = azure_response
+            .usage
+            .map(|u| TokenUsage {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                total_tokens: u.total_tokens,
+            })
+            .unwrap_or_else(|| TokenUsage::new(0, 0));
+
+        ChatResponse {
+            id: azure_response.id,
+            content,
+            usage,
+            model: azure_response.model,
+            provider: self.name().to_string(),
+            created_at: chrono::Utc::now(),
+            tool_calls,
+            finish_reason,
+        }
+    }
+
+    /// Map one SSE chunk into zero or more [`ChatChunk`]s (pure, unit-testable).
+    fn map_stream_chunk(chunk: AzureOpenAiStreamChunk) -> Vec<ChatChunk> {
+        let usage = chunk.usage.map(|u| TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+        });
+        chunk
+            .choices
+            .into_iter()
+            .map(|choice| ChatChunk {
+                id: chunk.id.clone(),
+                model: chunk.model.clone(),
+                delta: Delta {
+                    role: Self::map_role(choice.delta.role),
+                    content: choice.delta.content,
+                    tool_calls: choice.delta.tool_calls,
+                },
+                finish_reason: choice.finish_reason,
+                usage: usage.clone(),
             })
             .collect()
     }
@@ -173,13 +261,7 @@ impl Provider for AzureOpenAiProvider {
             });
         }
 
-        let azure_request = AzureOpenAiRequest {
-            model: request.model.clone(),
-            messages: Self::convert_messages(&request.messages),
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: false,
-        };
+        let azure_request = Self::build_request(&request, false);
 
         let url = self.endpoint_url(false);
 
@@ -210,29 +292,7 @@ impl Provider for AzureOpenAiProvider {
             .await
             .map_err(|e| GatewayError::provider("azure", e.to_string()))?;
 
-        let content = azure_response
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .unwrap_or_default();
-
-        let usage = azure_response
-            .usage
-            .map(|u| TokenUsage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                total_tokens: u.total_tokens,
-            })
-            .unwrap_or_else(|| TokenUsage::new(0, 0));
-
-        Ok(ChatResponse {
-            id: azure_response.id,
-            content,
-            usage,
-            model: azure_response.model,
-            provider: self.name().to_string(),
-            created_at: chrono::Utc::now(),
-        })
+        Ok(self.to_chat_response(azure_response))
     }
 
     #[instrument(skip(self, request), fields(provider = "azure"))]
@@ -247,13 +307,7 @@ impl Provider for AzureOpenAiProvider {
             });
         }
 
-        let azure_request = AzureOpenAiRequest {
-            model: request.model.clone(),
-            messages: Self::convert_messages(&request.messages),
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: true,
-        };
+        let azure_request = Self::build_request(&request, true);
 
         let url = self.endpoint_url(true);
 
@@ -296,22 +350,8 @@ impl Provider for AzureOpenAiProvider {
                             }
                             match serde_json::from_str::<AzureOpenAiStreamChunk>(data) {
                                 Ok(chunk) => {
-                                    let usage = chunk.usage.map(|u| TokenUsage {
-                                        prompt_tokens: u.prompt_tokens,
-                                        completion_tokens: u.completion_tokens,
-                                        total_tokens: u.total_tokens,
-                                    });
-                                    for choice in chunk.choices {
-                                        chunks.push(Ok(ChatChunk {
-                                            id: chunk.id.clone(),
-                                            model: chunk.model.clone(),
-                                            delta: Delta {
-                                                role: Self::map_role(choice.delta.role),
-                                                content: choice.delta.content,
-                                            },
-                                            finish_reason: choice.finish_reason,
-                                            usage: usage.clone(),
-                                        }));
+                                    for mapped in Self::map_stream_chunk(chunk) {
+                                        chunks.push(Ok(mapped));
                                     }
                                 }
                                 Err(_) => continue,
@@ -351,7 +391,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::types::{ChatRequest, Message, Role};
+    use crate::types::{ChatRequest, Message, Role, ToolCall, ToolCallFunction, ToolFunctionDefinition};
 
     fn create_provider() -> AzureOpenAiProvider {
         AzureOpenAiProvider::new(
@@ -368,6 +408,8 @@ mod tests {
                 role: Role::User,
                 content: "Hello".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             }],
             model: model.to_string(),
             max_tokens: None,
@@ -376,6 +418,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         }
     }
 
@@ -460,21 +503,29 @@ mod tests {
                 role: Role::System,
                 content: "You are a helper".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::User,
                 content: "Hi".to_string(),
                 name: Some("user1".to_string()),
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::Assistant,
                 content: "Hello!".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::Tool,
                 content: "tool result".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
         ];
 
@@ -578,5 +629,99 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 10);
         assert_eq!(usage.completion_tokens, 20);
         assert_eq!(usage.total_tokens, 30);
+    }
+
+    #[test]
+    fn test_build_request_forwards_tools_and_tool_choice_verbatim() {
+        let mut request = create_request("gpt-4o");
+        request.tools = Some(vec![ToolDefinition {
+            r#type: "function".to_string(),
+            function: ToolFunctionDefinition {
+                name: "get_weather".to_string(),
+                description: None,
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        }]);
+        request.tool_choice = Some(ToolChoice::Mode(crate::types::ToolChoiceMode::Required));
+
+        let upstream = serde_json::to_value(AzureOpenAiProvider::build_request(&request, true)).unwrap();
+        assert_eq!(upstream["stream"], true);
+        assert_eq!(upstream["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(upstream["tool_choice"], "required");
+
+        let plain = serde_json::to_value(AzureOpenAiProvider::build_request(
+            &create_request("gpt-4o"),
+            false,
+        ))
+        .unwrap();
+        assert!(plain.get("tools").is_none());
+        assert!(plain.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn test_convert_messages_passes_through_tool_fields() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_9".to_string(),
+                    r#type: "function".to_string(),
+                    function: ToolCallFunction {
+                        name: "lookup".to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                }]),
+            },
+            Message {
+                role: Role::Tool,
+                content: "ok".to_string(),
+                name: None,
+                tool_call_id: Some("call_9".to_string()),
+                tool_calls: None,
+            },
+        ];
+
+        let converted = AzureOpenAiProvider::convert_messages(&messages);
+        assert_eq!(converted[0].tool_calls.as_ref().unwrap()[0].id, "call_9");
+        assert_eq!(converted[1].tool_call_id.as_deref(), Some("call_9"));
+    }
+
+    #[test]
+    fn test_to_chat_response_keeps_tool_calls_and_finish_reason() {
+        let json = r#"{
+            "id": "chatcmpl-az",
+            "model": "gpt-4o",
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        }"#;
+        let provider = create_provider();
+        let resp = provider.to_chat_response(serde_json::from_str(json).unwrap());
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = resp.tool_calls.as_ref().expect("tool_calls");
+        assert_eq!(calls[0].function.name, "lookup");
+    }
+
+    #[test]
+    fn test_map_stream_chunk_forwards_tool_call_deltas() {
+        let json = r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q:"}}]},"finish_reason":"tool_calls"}]}"#;
+        let chunks = AzureOpenAiProvider::map_stream_chunk(serde_json::from_str(json).unwrap());
+        assert_eq!(chunks.len(), 1);
+        let calls = chunks[0].delta.tool_calls.as_ref().expect("tool_calls");
+        assert_eq!(calls[0].index, 0);
+        assert_eq!(calls[0].id.as_deref(), Some("call_1"));
+        assert_eq!(
+            calls[0].function.as_ref().unwrap().arguments.as_deref(),
+            Some("{\"q:")
+        );
+        assert_eq!(chunks[0].finish_reason.as_deref(), Some("tool_calls"));
     }
 }

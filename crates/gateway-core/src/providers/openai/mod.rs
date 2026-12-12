@@ -8,7 +8,10 @@ use tracing::instrument;
 
 use crate::error::GatewayError;
 use crate::providers::traits::Provider;
-use crate::types::{ChatChunk, ChatRequest, ChatResponse, Delta, Message, Role, TokenUsage};
+use crate::types::{
+    ChatChunk, ChatRequest, ChatResponse, Delta, Message, Role, TokenUsage, ToolCall, ToolCallDelta, ToolChoice,
+    ToolDefinition,
+};
 
 const OPENAI_MODELS: &[&str] = &[
     "gpt-4o",
@@ -28,6 +31,12 @@ struct OpenAiRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     stream: bool,
+    /// OpenAI's wire shape — forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ToolDefinition>>,
+    /// OpenAI's wire shape — forwarded verbatim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<ToolChoice>,
 }
 
 #[derive(Debug, Serialize)]
@@ -36,6 +45,10 @@ struct OpenAiMessage {
     content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 /// OpenAI API response format
@@ -57,6 +70,8 @@ struct OpenAiChoice {
 #[derive(Debug, Deserialize)]
 struct OpenAiResponseMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +102,8 @@ struct OpenAiStreamChoice {
 struct OpenAiStreamDelta {
     role: Option<String>,
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 /// OpenAI provider implementation
@@ -130,6 +147,77 @@ impl OpenAiProvider {
                 },
                 content: m.content.clone(),
                 name: m.name.clone(),
+                tool_call_id: m.tool_call_id.clone(),
+                tool_calls: m.tool_calls.clone(),
+            })
+            .collect()
+    }
+
+    /// Build the upstream payload; OpenAI's format is the gateway's inbound
+    /// format, so `tools`/`tool_choice` pass through untouched.
+    fn build_request(request: &ChatRequest, stream: bool) -> OpenAiRequest {
+        OpenAiRequest {
+            model: request.model.clone(),
+            messages: Self::convert_messages(&request.messages),
+            max_tokens: request.max_tokens,
+            temperature: request.temperature,
+            stream,
+            tools: request.tools.clone(),
+            tool_choice: request.tool_choice.clone(),
+        }
+    }
+
+    /// Translate a parsed upstream response into [`ChatResponse`], keeping the
+    /// provider's `finish_reason` and any tool calls verbatim.
+    fn to_chat_response(&self, openai_response: OpenAiResponse) -> ChatResponse {
+        let choice = openai_response.choices.first();
+        let content = choice
+            .and_then(|c| c.message.content.clone())
+            .unwrap_or_default();
+        let tool_calls = choice.and_then(|c| c.message.tool_calls.clone());
+        let finish_reason = choice.and_then(|c| c.finish_reason.clone());
+
+        let usage = openai_response
+            .usage
+            .map(|u| TokenUsage {
+                prompt_tokens: u.prompt_tokens,
+                completion_tokens: u.completion_tokens,
+                total_tokens: u.total_tokens,
+            })
+            .unwrap_or_else(|| TokenUsage::new(0, 0));
+
+        ChatResponse {
+            id: openai_response.id,
+            content,
+            usage,
+            model: openai_response.model,
+            provider: self.name().to_string(),
+            created_at: chrono::Utc::now(),
+            tool_calls,
+            finish_reason,
+        }
+    }
+
+    /// Map one SSE chunk into zero or more [`ChatChunk`]s (pure, unit-testable).
+    fn map_stream_chunk(chunk: OpenAiStreamChunk) -> Vec<ChatChunk> {
+        let usage = chunk.usage.map(|u| TokenUsage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+        });
+        chunk
+            .choices
+            .into_iter()
+            .map(|choice| ChatChunk {
+                id: chunk.id.clone(),
+                model: chunk.model.clone(),
+                delta: Delta {
+                    role: Self::map_role(choice.delta.role),
+                    content: choice.delta.content,
+                    tool_calls: choice.delta.tool_calls,
+                },
+                finish_reason: choice.finish_reason,
+                usage: usage.clone(),
             })
             .collect()
     }
@@ -150,13 +238,7 @@ impl Provider for OpenAiProvider {
             });
         }
 
-        let openai_request = OpenAiRequest {
-            model: request.model.clone(),
-            messages: Self::convert_messages(&request.messages),
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: false,
-        };
+        let openai_request = Self::build_request(&request, false);
 
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -187,29 +269,7 @@ impl Provider for OpenAiProvider {
             .await
             .map_err(|e| GatewayError::provider("openai", e.to_string()))?;
 
-        let content = openai_response
-            .choices
-            .first()
-            .and_then(|c| c.message.content.clone())
-            .unwrap_or_default();
-
-        let usage = openai_response
-            .usage
-            .map(|u| TokenUsage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                total_tokens: u.total_tokens,
-            })
-            .unwrap_or_else(|| TokenUsage::new(0, 0));
-
-        Ok(ChatResponse {
-            id: openai_response.id,
-            content,
-            usage,
-            model: openai_response.model,
-            provider: self.name().to_string(),
-            created_at: chrono::Utc::now(),
-        })
+        Ok(self.to_chat_response(openai_response))
     }
 
     #[instrument(skip(self, request), fields(provider = "openai"))]
@@ -224,13 +284,7 @@ impl Provider for OpenAiProvider {
             });
         }
 
-        let openai_request = OpenAiRequest {
-            model: request.model.clone(),
-            messages: Self::convert_messages(&request.messages),
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: true,
-        };
+        let openai_request = Self::build_request(&request, true);
 
         let url = format!("{}/chat/completions", self.base_url);
 
@@ -275,23 +329,8 @@ impl Provider for OpenAiProvider {
                                 }
                                 match serde_json::from_str::<OpenAiStreamChunk>(data) {
                                     Ok(chunk) => {
-                                        // Map provider usage from terminal chunk (stream_options.include_usage)
-                                        let usage = chunk.usage.map(|u| TokenUsage {
-                                            prompt_tokens: u.prompt_tokens,
-                                            completion_tokens: u.completion_tokens,
-                                            total_tokens: u.total_tokens,
-                                        });
-                                        for choice in chunk.choices {
-                                            chunks.push(Ok(ChatChunk {
-                                                id: chunk.id.clone(),
-                                                model: chunk.model.clone(),
-                                                delta: Delta {
-                                                    role: Self::map_role(choice.delta.role),
-                                                    content: choice.delta.content,
-                                                },
-                                                finish_reason: choice.finish_reason,
-                                                usage: usage.clone(),
-                                            }));
+                                        for mapped in Self::map_stream_chunk(chunk) {
+                                            chunks.push(Ok(mapped));
                                         }
                                     }
                                     Err(_) => continue,
@@ -329,7 +368,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::types::{ChatRequest, Message, Role};
+    use crate::types::{
+        ChatRequest, Message, Role, ToolCall, ToolCallFunction, ToolChoiceFunction, ToolFunctionDefinition,
+    };
 
     fn create_provider() -> OpenAiProvider {
         OpenAiProvider::new(
@@ -344,6 +385,8 @@ mod tests {
                 role: Role::User,
                 content: "Hello".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             }],
             model: model.to_string(),
             max_tokens: None,
@@ -352,6 +395,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         }
     }
 
@@ -436,21 +480,29 @@ mod tests {
                 role: Role::System,
                 content: "You are a helper".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::User,
                 content: "Hi".to_string(),
                 name: Some("user1".to_string()),
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::Assistant,
                 content: "Hello!".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
             Message {
                 role: Role::Tool,
                 content: "tool result".to_string(),
                 name: None,
+                tool_call_id: None,
+                tool_calls: None,
             },
         ];
 
@@ -542,6 +594,7 @@ mod tests {
             delta: Delta {
                 role: None,
                 content: None,
+                tool_calls: None,
             },
             finish_reason: None,
             usage: Some(usage.clone()),
@@ -551,5 +604,158 @@ mod tests {
         assert_eq!(u.prompt_tokens, 10);
         assert_eq!(u.completion_tokens, 20);
         assert_eq!(u.total_tokens, 30);
+    }
+
+    #[test]
+    fn test_build_request_forwards_tools_and_tool_choice_verbatim() {
+        let mut request = create_request("gpt-4");
+        request.tools = Some(vec![ToolDefinition {
+            r#type: "function".to_string(),
+            function: ToolFunctionDefinition {
+                name: "get_weather".to_string(),
+                description: Some("Get weather".to_string()),
+                parameters: serde_json::json!({"type":"object","properties":{}}),
+            },
+        }]);
+        request.tool_choice = Some(ToolChoice::Function {
+            r#type: "function".to_string(),
+            function: ToolChoiceFunction {
+                name: "get_weather".to_string(),
+            },
+        });
+
+        let upstream = serde_json::to_value(OpenAiProvider::build_request(&request, false)).unwrap();
+        assert_eq!(upstream["tools"][0]["type"], "function");
+        assert_eq!(upstream["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            upstream["tools"][0]["function"]["parameters"]["type"],
+            "object"
+        );
+        assert_eq!(upstream["tool_choice"]["type"], "function");
+        assert_eq!(upstream["tool_choice"]["function"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn test_build_request_omits_absent_tools() {
+        let upstream = serde_json::to_value(OpenAiProvider::build_request(
+            &create_request("gpt-4"),
+            false,
+        ))
+        .unwrap();
+        assert!(upstream.get("tools").is_none());
+        assert!(upstream.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn test_convert_messages_passes_through_tool_fields() {
+        let messages = vec![
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".to_string(),
+                    r#type: "function".to_string(),
+                    function: ToolCallFunction {
+                        name: "get_weather".to_string(),
+                        arguments: "{\"city\":\"Paris\"}".to_string(),
+                    },
+                }]),
+            },
+            Message {
+                role: Role::Tool,
+                content: "18C".to_string(),
+                name: None,
+                tool_call_id: Some("call_1".to_string()),
+                tool_calls: None,
+            },
+        ];
+
+        let converted = OpenAiProvider::convert_messages(&messages);
+        let calls = converted[0].tool_calls.as_ref().expect("tool_calls");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(converted[1].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(converted[1].content, "18C");
+    }
+
+    #[test]
+    fn test_to_chat_response_keeps_tool_calls_and_finish_reason() {
+        let json = r#"{
+            "id": "chatcmpl-1",
+            "model": "gpt-4o",
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+        }"#;
+        let provider = create_provider();
+        let resp = provider.to_chat_response(serde_json::from_str(json).unwrap());
+
+        assert_eq!(resp.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(resp.content, "");
+        let calls = resp.tool_calls.as_ref().expect("tool_calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].r#type, "function");
+        assert_eq!(calls[0].function.name, "get_weather");
+        assert_eq!(calls[0].function.arguments, "{\"city\":\"Paris\"}");
+    }
+
+    #[test]
+    fn test_to_chat_response_text_completion_finish_reason() {
+        let json = r#"{
+            "id": "chatcmpl-1",
+            "model": "gpt-4o",
+            "choices": [{"message": {"content": "Hi"}, "finish_reason": "stop"}],
+            "usage": null
+        }"#;
+        let provider = create_provider();
+        let resp = provider.to_chat_response(serde_json::from_str(json).unwrap());
+        assert_eq!(resp.content, "Hi");
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert!(resp.tool_calls.is_none());
+    }
+
+    #[test]
+    fn test_map_stream_chunk_assembles_tool_call_deltas() {
+        let first = r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#;
+        let fragment = r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"ci"}}]},"finish_reason":null}]}"#;
+        let last = r#"{"id":"c1","model":"gpt-4o","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+
+        let chunks: Vec<ChatChunk> = [first, fragment, last]
+            .iter()
+            .flat_map(|json| OpenAiProvider::map_stream_chunk(serde_json::from_str(json).expect("chunk json")))
+            .collect();
+        assert_eq!(chunks.len(), 3);
+
+        let opening = &chunks[0].delta.tool_calls.as_ref().expect("opening delta");
+        assert_eq!(opening[0].index, 0);
+        assert_eq!(opening[0].id.as_deref(), Some("call_1"));
+        assert_eq!(opening[0].r#type.as_deref(), Some("function"));
+        assert_eq!(
+            opening[0].function.as_ref().unwrap().name.as_deref(),
+            Some("get_weather")
+        );
+
+        let frag = &chunks[1].delta.tool_calls.as_ref().expect("fragment delta");
+        assert_eq!(frag[0].index, 0);
+        assert!(frag[0].id.is_none());
+
+        let mut arguments = String::new();
+        for chunk in &chunks {
+            if let Some(calls) = &chunk.delta.tool_calls
+                && let Some(function) = &calls[0].function
+            {
+                arguments.push_str(function.arguments.as_deref().unwrap_or(""));
+            }
+        }
+        assert_eq!(arguments, "{\"city\":\"Paris\"}");
+        assert_eq!(chunks[2].finish_reason.as_deref(), Some("tool_calls"));
     }
 }

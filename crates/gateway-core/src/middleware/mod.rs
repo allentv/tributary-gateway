@@ -367,6 +367,16 @@ impl ChatCache {
         // Streaming responses are never stored, but hash the flag anyway so a
         // streaming and a non-streaming request can never collide on a key.
         request.stream.hash(&mut hasher);
+        // Tools change which provider response comes back, so they must key
+        // the cache too. Serialized form (not structural equality) keeps
+        // `None` ("absent") distinct from `Some([])` ("empty"): MCP tool
+        // injection only runs for absent tools.
+        if let Ok(tools_json) = serde_json::to_vec(&request.tools) {
+            tools_json.hash(&mut hasher);
+        }
+        if let Ok(choice_json) = serde_json::to_vec(&request.tool_choice) {
+            choice_json.hash(&mut hasher);
+        }
 
         format!("chat:{:x}", hasher.finish())
     }
@@ -648,6 +658,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         }
     }
 
@@ -659,6 +670,8 @@ mod tests {
             model: "gpt-4".to_string(),
             provider: "openai".to_string(),
             created_at: chrono::Utc::now(),
+            tool_calls: None,
+            finish_reason: None,
         }
     }
 
@@ -759,6 +772,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         };
 
         let req_a = request(Some(0.5), Some(100));
@@ -848,6 +862,42 @@ mod tests {
             cache.get_cached(&non_stream).await.is_none(),
             "a streaming entry must not be visible under the non-streaming key"
         );
+    }
+
+    #[test]
+    fn cache_key_separates_tools_shapes() {
+        use crate::types::{ToolChoice, ToolChoiceMode, ToolDefinition, ToolFunctionDefinition};
+
+        let base = test_request("gpt-4");
+        let no_tools_key = ChatCache::cache_key(&base);
+
+        // Absent vs empty differ: MCP injection only runs when `tools` is absent.
+        let mut empty = test_request("gpt-4");
+        empty.tools = Some(vec![]);
+        assert_ne!(no_tools_key, ChatCache::cache_key(&empty));
+
+        let tool = ToolDefinition {
+            r#type: "function".to_string(),
+            function: ToolFunctionDefinition {
+                name: "f".to_string(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        };
+
+        // Identical requests with identical tools key identically.
+        let mut first = test_request("gpt-4");
+        first.tools = Some(vec![tool.clone()]);
+        first.tool_choice = Some(ToolChoice::Mode(ToolChoiceMode::Auto));
+        let mut second = test_request("gpt-4");
+        second.tools = Some(vec![tool]);
+        second.tool_choice = Some(ToolChoice::Mode(ToolChoiceMode::Auto));
+        let with_tools_key = ChatCache::cache_key(&first);
+        assert_eq!(with_tools_key, ChatCache::cache_key(&second));
+
+        // A different tool_choice is a different request.
+        second.tool_choice = Some(ToolChoice::Mode(ToolChoiceMode::Required));
+        assert_ne!(with_tools_key, ChatCache::cache_key(&second));
     }
 
     #[tokio::test]
@@ -1336,6 +1386,8 @@ mod tests {
                 model: "gpt-4".to_string(),
                 provider: "openai".to_string(),
                 created_at: chrono::Utc::now(),
+                tool_calls: None,
+                finish_reason: None,
             })
             .unwrap()
         }
@@ -1479,6 +1531,7 @@ mod tests {
                 provider: None,
                 tools: None,
                 tool_calls: None,
+                tool_choice: None,
             };
 
             let req = Request::builder()

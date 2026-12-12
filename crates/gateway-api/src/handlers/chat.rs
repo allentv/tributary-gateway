@@ -1,16 +1,89 @@
 use axum::Json;
 use axum::extract::Extension;
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use gateway_core::error::GatewayError;
-use gateway_core::types::{ChatRequest, ChatResponse};
+use gateway_core::types::{ChatRequest, ChatResponse, ToolDefinition, ToolFunctionDefinition};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use crate::AppState;
+
+/// Build an OpenAI-shaped `invalid_request_error` response.
+fn invalid_request_error(param: Option<&str>, message: impl Into<String>, code: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": message.into(),
+                "type": "invalid_request_error",
+                "param": param,
+                "code": code,
+            }
+        })),
+    )
+}
+
+/// Map a `Json` extraction failure onto an OpenAI-shaped 400 so clients see
+/// which request field was rejected instead of axum's raw 422 text.
+fn map_json_rejection(rejection: JsonRejection) -> (StatusCode, Json<Value>) {
+    const DATA_PREFIX: &str = "Failed to deserialize the JSON body into the target type: ";
+    const SYNTAX_PREFIX: &str = "Failed to parse the request body as JSON: ";
+
+    match rejection {
+        JsonRejection::JsonDataError(err) => {
+            let text = err.body_text();
+            let message = text.strip_prefix(DATA_PREFIX).unwrap_or(&text);
+            let code = if message.contains("unknown field `") {
+                "unknown_parameter"
+            } else if message.contains("missing field `") {
+                "missing_required_parameter"
+            } else {
+                "invalid_value"
+            };
+            invalid_request_error(offending_param(message), message, code)
+        }
+        JsonRejection::JsonSyntaxError(err) => {
+            let text = err.body_text();
+            let message = text.strip_prefix(SYNTAX_PREFIX).unwrap_or(&text);
+            invalid_request_error(None, message, "invalid_json")
+        }
+        other => (
+            other.status(),
+            Json(json!({
+                "error": {
+                    "message": other.body_text(),
+                    "type": "invalid_request_error",
+                    "param": Value::Null,
+                    "code": "invalid_request",
+                }
+            })),
+        ),
+    }
+}
+
+/// Best-effort offending-field name for a deserialization error: the token
+/// after `field `` (covers `unknown field`/`missing field` and our
+/// field-naming messages), else the serde_path_to_error path prefix
+/// (`tool_choice: data did not match …`).
+fn offending_param(message: &str) -> Option<&str> {
+    if let Some((_, rest)) = message.split_once("field `")
+        && let Some(name) = rest.split('`').next()
+        && !name.is_empty()
+    {
+        return Some(name);
+    }
+    let head = message.split(": ").next()?;
+    (!head.is_empty()
+        && head
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']')))
+    .then_some(head)
+}
 
 /// Handle chat completion requests (both streaming and non-streaming)
 #[cfg_attr(
@@ -31,8 +104,13 @@ use crate::AppState;
 )]
 pub async fn chat_completion(
     Extension(state): Extension<Arc<AppState>>,
-    Json(mut request): Json<ChatRequest>,
+    payload: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    let Json(mut request) = match payload {
+        Ok(extracted) => extracted,
+        Err(rejection) => return Err(map_json_rejection(rejection)),
+    };
+
     tracing::info!(
         model = %request.model,
         messages = request.messages.len(),
@@ -45,21 +123,21 @@ pub async fn chat_completion(
         return Err(GatewayError::Serialization("Messages cannot be empty".to_string()).into());
     }
 
-    // Inject MCP tool definitions into the request if MCP is enabled and tools not already set
+    // Inject MCP tool definitions into the request if MCP is enabled and tools not
+    // already set; injected tools flow through each provider's translation like
+    // client-supplied ones.
     if request.tools.is_none() && state.mcp_config_enabled {
         let mcp_tools = state.mcp_registry.list_tools().await;
         if !mcp_tools.is_empty() {
-            let tools: Vec<Value> = mcp_tools
+            let tools: Vec<ToolDefinition> = mcp_tools
                 .iter()
-                .map(|t| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": t.input_schema,
-                        }
-                    })
+                .map(|t| ToolDefinition {
+                    r#type: "function".to_string(),
+                    function: ToolFunctionDefinition {
+                        name: t.name.clone(),
+                        description: Some(t.description.clone()),
+                        parameters: t.input_schema.clone(),
+                    },
                 })
                 .collect();
             request.tools = Some(tools);
@@ -94,6 +172,24 @@ async fn handle_non_streaming(
         }
     };
 
+    // finish_reason comes from the provider; the fallback only applies where
+    // nothing is known (never on a tool-call path, which always carries
+    // tool_calls).
+    let finish_reason = response.finish_reason.clone().unwrap_or_else(|| {
+        if response.tool_calls.is_some() {
+            "tool_calls".to_string()
+        } else {
+            "stop".to_string()
+        }
+    });
+    let mut message = json!({
+        "role": "assistant",
+        "content": response.content,
+    });
+    if let Some(tool_calls) = &response.tool_calls {
+        message["tool_calls"] = json!(tool_calls);
+    }
+
     let body = json!({
         "id": response.id,
         "object": "chat.completion",
@@ -101,11 +197,8 @@ async fn handle_non_streaming(
         "model": response.model,
         "choices": [{
             "index": 0,
-            "message": {
-                "role": "assistant",
-                "content": response.content,
-            },
-            "finish_reason": "stop",
+            "message": message,
+            "finish_reason": finish_reason,
         }],
         "usage": {
             "prompt_tokens": response.usage.prompt_tokens,
@@ -174,6 +267,13 @@ async fn handle_streaming(state: Arc<AppState>, request: ChatRequest) -> Result<
                             );
                         }
 
+                        let mut delta = json!({
+                            "role": chunk.delta.role,
+                            "content": chunk.delta.content,
+                        });
+                        if let Some(tool_calls) = &chunk.delta.tool_calls {
+                            delta["tool_calls"] = json!(tool_calls);
+                        }
                         let mut data = json!({
                             "id": chunk.id,
                             "object": "chat.completion.chunk",
@@ -181,10 +281,7 @@ async fn handle_streaming(state: Arc<AppState>, request: ChatRequest) -> Result<
                             "model": chunk.model,
                             "choices": [{
                                 "index": 0,
-                                "delta": {
-                                    "role": chunk.delta.role,
-                                    "content": chunk.delta.content,
-                                },
+                                "delta": delta,
                                 "finish_reason": chunk.finish_reason,
                             }],
                         });
@@ -560,6 +657,7 @@ mod tests {
             delta: Delta {
                 role: None,
                 content: None,
+                tool_calls: None,
             },
             finish_reason: Some("stop".to_string()),
             usage: Some(TokenUsage {
@@ -607,6 +705,7 @@ mod tests {
             delta: Delta {
                 role: Some("assistant".to_string()),
                 content: Some("Hello".to_string()),
+                tool_calls: None,
             },
             finish_reason: None,
             usage: None,
@@ -636,5 +735,216 @@ mod tests {
 
         let parsed: Value = serde_json::from_str(&data.to_string()).unwrap();
         assert!(parsed.get("usage").is_none());
+    }
+
+    /// POST `body` at the chat route and return the response.
+    async fn post_chat(config: &gateway_config::schema::GatewayConfig, body: &Value) -> Response {
+        let state = make_state(config).await;
+        let app = Router::new()
+            .route("/v1/chat/completions", axum::routing::post(chat_completion))
+            .layer(Extension(state));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        app.oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_chat_unknown_field_returns_shaped_400_naming_field() {
+        let config = test_config();
+        for field in [
+            "response_format",
+            "top_p",
+            "stop",
+            "seed",
+            "n",
+            "logprobs",
+            "reasoning_effort",
+        ] {
+            let mut body = serde_json::json!({
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "Hello"}],
+            });
+            body[field] = serde_json::json!({"type": "json_object"});
+            let resp = post_chat(&config, &body).await;
+            assert_eq!(resp.status(), 400, "field {field}");
+
+            let json = body_json(resp).await;
+            let error = &json["error"];
+            assert_eq!(error["type"], "invalid_request_error", "field {field}");
+            assert_eq!(error["param"], field, "field {field}");
+            assert_eq!(error["code"], "unknown_parameter", "field {field}");
+            let message = error["message"].as_str().expect("message");
+            assert!(
+                message.contains(field),
+                "message must name {field}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chat_multimodal_content_returns_shaped_400() {
+        let config = test_config();
+        let body = serde_json::json!({
+            "model": "gpt-4",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "Hello"}]
+            }],
+        });
+        let resp = post_chat(&config, &body).await;
+        assert_eq!(resp.status(), 400);
+
+        let json = body_json(resp).await;
+        let error = &json["error"];
+        assert_eq!(error["type"], "invalid_request_error");
+        assert_eq!(error["param"], "content");
+        let message = error["message"].as_str().expect("message");
+        assert!(
+            message.contains("content"),
+            "message must name `content`: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chat_malformed_json_returns_shaped_400() {
+        let config = test_config();
+        let state = make_state(&config).await;
+        let app = Router::new()
+            .route("/v1/chat/completions", axum::routing::post(chat_completion))
+            .layer(Extension(state));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from("{not json"))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 400);
+
+        let json = body_json(resp).await;
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert_eq!(json["error"]["code"], "invalid_json");
+    }
+
+    /// Spin up a local OpenAI-compatible upstream that records the request it
+    /// received and answers with `response_body`.
+    async fn spawn_mock_upstream(captured: Arc<std::sync::Mutex<Value>>, response_body: Value) -> String {
+        use axum::routing::post;
+        let handler = post(move |axum::Json(body): axum::Json<Value>| {
+            let captured = captured.clone();
+            let response_body = response_body.clone();
+            async move {
+                *captured.lock().expect("capture lock") = body;
+                axum::Json(response_body)
+            }
+        });
+        let app = Router::new().route("/v1/chat/completions", handler);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock upstream");
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn test_chat_tools_round_trip_forwarded_and_returned() {
+        let captured = Arc::new(std::sync::Mutex::new(Value::Null));
+        let upstream_response = serde_json::json!({
+            "id": "chatcmpl-mock",
+            "model": "gpt-4",
+            "choices": [{
+                "message": {
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12}
+        });
+        let base_url = spawn_mock_upstream(captured.clone(), upstream_response).await;
+
+        let mut config = test_config();
+        config.providers.get_mut("openai").unwrap().base_url = base_url;
+
+        let body = serde_json::json!({
+            "model": "gpt-4",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get the weather",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }],
+            "tool_choice": "auto"
+        });
+        let resp = post_chat(&config, &body).await;
+        assert_eq!(resp.status(), 200);
+
+        let json = body_json(resp).await;
+        let choice = &json["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert_eq!(choice["message"]["role"], "assistant");
+        let tool_calls = &choice["message"]["tool_calls"];
+        assert_eq!(tool_calls[0]["id"], "call_1");
+        assert_eq!(tool_calls[0]["type"], "function");
+        assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            tool_calls[0]["function"]["arguments"],
+            serde_json::json!("{\"city\":\"Paris\"}"),
+            "arguments stay a JSON-encoded string on the wire"
+        );
+
+        // The upstream received the client's tools verbatim.
+        let upstream = captured.lock().expect("capture lock").clone();
+        assert_eq!(upstream["tools"][0]["function"]["name"], "get_weather");
+        assert_eq!(upstream["tool_choice"], "auto");
+        assert_eq!(upstream["stream"], false);
+    }
+
+    #[tokio::test]
+    async fn test_chat_normal_request_still_takes_success_path() {
+        let captured = Arc::new(std::sync::Mutex::new(Value::Null));
+        let upstream_response = serde_json::json!({
+            "id": "chatcmpl-mock",
+            "model": "gpt-4",
+            "choices": [{
+                "message": {"content": "Hi there"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 3, "total_tokens": 6}
+        });
+        let base_url = spawn_mock_upstream(captured.clone(), upstream_response).await;
+
+        let mut config = test_config();
+        config.providers.get_mut("openai").unwrap().base_url = base_url;
+
+        let resp = post_chat(&config, &chat_request("gpt-4")).await;
+        assert_eq!(resp.status(), 200);
+
+        let json = body_json(resp).await;
+        let choice = &json["choices"][0];
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(choice["message"]["content"], "Hi there");
+        assert!(
+            choice["message"].get("tool_calls").is_none(),
+            "no tool_calls on a plain text response"
+        );
+
+        let upstream = captured.lock().expect("capture lock").clone();
+        assert!(upstream.get("tools").is_none());
+        assert!(upstream.get("tool_choice").is_none());
     }
 }

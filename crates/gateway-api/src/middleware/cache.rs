@@ -257,6 +257,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         })
         .unwrap()
     }
@@ -391,6 +392,7 @@ mod tests {
             provider: None,
             tools: None,
             tool_calls: None,
+            tool_choice: None,
         };
         state
             .cache
