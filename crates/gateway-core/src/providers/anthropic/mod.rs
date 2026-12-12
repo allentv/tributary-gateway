@@ -122,6 +122,18 @@ impl AnthropicProvider {
         }
     }
 
+    /// Join `endpoint` onto a configured base URL, producing
+    /// `{root}/v1/{endpoint}` whether or not the base ends with `/v1`
+    /// (trailing slashes are ignored).
+    ///
+    /// Both `https://api.anthropic.com` and `https://api.anthropic.com/v1`
+    /// normalize to `https://api.anthropic.com/v1/messages`.
+    pub fn endpoint_url(base_url: &str, endpoint: &str) -> String {
+        let base = base_url.trim_end_matches('/');
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        format!("{root}/v1/{endpoint}")
+    }
+
     fn convert_messages(messages: &[Message]) -> (Option<String>, Vec<AnthropicMessage>) {
         let mut system = None;
         let mut api_messages = Vec::new();
@@ -179,7 +191,7 @@ impl Provider for AnthropicProvider {
             stream: false,
         };
 
-        let url = format!("{}/messages", self.base_url);
+        let url = Self::endpoint_url(&self.base_url, "messages");
 
         let response = self
             .client
@@ -253,7 +265,7 @@ impl Provider for AnthropicProvider {
             stream: true,
         };
 
-        let url = format!("{}/messages", self.base_url);
+        let url = Self::endpoint_url(&self.base_url, "messages");
 
         let response = self
             .client
@@ -522,6 +534,38 @@ mod tests {
         assert_eq!(converted[1].content, "Hello!");
         assert_eq!(converted[2].role, "user");
         assert_eq!(converted[2].content, "tool result");
+    }
+
+    #[test]
+    fn test_endpoint_url_normalizes_v1() {
+        // Config base without /v1 (as shipped in config/default.yaml)
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com", "messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Config base already ending in /v1 (as in README)
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com/v1", "messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // Trailing slash variants
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com/", "messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com/v1/", "messages"),
+            "https://api.anthropic.com/v1/messages"
+        );
+        // The models endpoint normalizes the same way
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com", "models"),
+            "https://api.anthropic.com/v1/models"
+        );
+        assert_eq!(
+            AnthropicProvider::endpoint_url("https://api.anthropic.com/v1", "models"),
+            "https://api.anthropic.com/v1/models"
+        );
     }
 
     #[test]

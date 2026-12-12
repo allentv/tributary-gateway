@@ -5,8 +5,7 @@ use tracing::{info, warn};
 
 use crate::error::GatewayError;
 use crate::providers::{
-    AnthropicProvider, AzureOpenAiProvider, BedrockProvider, CustomProvider, GoogleProvider, OpenAiProvider, Provider,
-    VertexAiProvider,
+    AnthropicProvider, AzureOpenAiProvider, BedrockProvider, OpenAiProvider, Provider, VertexAiProvider,
 };
 use crate::types::{ChatChunk, ChatRequest, ChatResponse};
 use gateway_config::schema::{GatewayConfig, ProviderConfig};
@@ -14,6 +13,11 @@ use gateway_config::schema::{GatewayConfig, ProviderConfig};
 pub mod registry;
 
 pub use registry::{ProviderRegistry, ProviderSummary, RegistryError};
+
+/// Provider names with a working implementation. Config entries outside this
+/// set are rejected when the router is built, so stubs can never become
+/// selectable or show up in `/v1/models`.
+pub const IMPLEMENTED_PROVIDERS: &[&str] = &["openai", "anthropic", "azure", "vertex", "bedrock"];
 
 /// Router that manages provider selection and request routing
 pub struct Router {
@@ -135,10 +139,6 @@ impl Router {
                 config.api_key.clone(),
                 config.base_url.clone(),
             )),
-            "google" => Box::new(GoogleProvider::new(
-                config.api_key.clone(),
-                config.base_url.clone(),
-            )),
             "azure" => Box::new(AzureOpenAiProvider::new(
                 config.api_key.clone(),
                 config.base_url.clone(),
@@ -169,14 +169,12 @@ impl Router {
                     .unwrap_or_else(|| "us-east-1".to_string()),
                 config.base_url.clone(),
             )),
-            _ => {
-                // Treat unknown providers as custom OpenAI-compatible providers
-                Box::new(CustomProvider::new(
-                    name.to_string(),
-                    config.api_key.clone(),
-                    config.base_url.clone(),
-                    config.models.clone(),
-                ))
+            other => {
+                return Err(GatewayError::Configuration(format!(
+                    "Provider '{}' is not implemented; implemented providers: {}",
+                    other,
+                    IMPLEMENTED_PROVIDERS.join(", ")
+                )));
             }
         };
         Ok(provider)

@@ -25,7 +25,9 @@ providers:
 
   anthropic:
     api_key: "${ANTHROPIC_API_KEY}"
-    base_url: "https://api.anthropic.com"
+    # Anthropic's API lives under /v1; the gateway normalizes bases with or
+    # without the /v1 suffix when building request URLs.
+    base_url: "https://api.anthropic.com/v1"
     models:
       - claude-sonnet-4-20250514
       - claude-3-5-sonnet-20241022

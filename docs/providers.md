@@ -43,7 +43,9 @@ A provider is wired in by:
 
 ## Built-in providers
 
-The gateway includes six built-in providers: OpenAI, Anthropic, Azure OpenAI, Google Vertex AI, AWS Bedrock, and Google (stub). Each implements the `Provider` trait and can be configured under the `providers` map.
+The gateway includes five implemented providers: OpenAI, Anthropic, Azure OpenAI, Google Vertex AI, and AWS Bedrock. Each implements the `Provider` trait and can be configured under the `providers` map.
+
+Two further provider types exist only as stubs — Google (`google`) and custom OpenAI-compatible names — and are **not selectable**: the router refuses to construct them, so a config entry referencing one fails startup with an error naming the provider (see [Unimplemented providers](#unimplemented-providers)). `/v1/models` therefore only ever advertises models from the five implemented providers.
 
 ### OpenAI
 
@@ -76,6 +78,8 @@ providers:
 - **Default models**: `claude-sonnet-4-20250514`, `claude-3-5-sonnet-20241022`, `claude-3-5-haiku-20241022`, `claude-3-opus-20240229`, `claude-3-sonnet-20240229`, `claude-3-haiku-20240307`
 - **System message extraction**: the gateway separates `Role::System` messages into a distinct `system` field on the Anthropic request (Anthropic's API takes system prompts separately from the message list). User, assistant, and tool messages are mapped to roles in the message list.
 - **Streaming event types** (Anthropic SSE, tagged by `type`): `content_block_delta` (carries incremental `delta.text`), `content_block_start`, `message_start`, and `message_stop`.
+- **Endpoint URL**: chat requests go to `{base}/v1/messages` whether or not the configured `base_url` ends with `/v1` (trailing slashes are ignored), so both `https://api.anthropic.com` and `https://api.anthropic.com/v1` work. Anthropic requires `x-api-key` authentication rather than a bearer token.
+- **Readiness**: `/ready` probes Anthropic via `GET {base}/v1/models` with the `x-api-key` header.
 - **Timeout**: 30 seconds default.
 
 Example config:
@@ -84,7 +88,7 @@ Example config:
 providers:
   anthropic:
     api_key: "${ANTHROPIC_API_KEY}"
-    base_url: "https://api.anthropic.com"
+    base_url: "https://api.anthropic.com/v1"
     models:
       - claude-sonnet-4-20250514
       - claude-3-5-sonnet-20241022
@@ -189,44 +193,20 @@ providers:
       tokens_per_minute: 100000
 ```
 
-### Google (stub)
+### Unimplemented providers
 
-- **Source**: `crates/gateway-core/src/providers/google.rs`
-- **Name**: `google`
-- **Status**: **Stub — not yet implemented.** Both `complete_chat` and `stream_chat` return `GatewayError::Internal("Google provider not yet implemented")`. The declared models are `gemini-2.0-flash`, `gemini-2.0-pro`, `gemini-1.5-flash`, `gemini-1.5-pro`, and it advertises streaming support, but no real API calls are made.
+Two provider types exist as stubs only and **cannot be configured**:
 
-Example config:
+- **Google** (`crates/gateway-core/src/providers/google.rs`, name `google`) — `complete_chat` and `stream_chat` always return `GatewayError::Internal("Google provider not yet implemented")`.
+- **Custom / OpenAI-compatible** (`crates/gateway-core/src/providers/custom.rs`, any other name such as `local-llama`) — always returns `GatewayError::Internal("Custom provider '<name>' not yet implemented")`.
 
-```yaml
-providers:
-  google:
-    api_key: "${GOOGLE_API_KEY}"
-    base_url: "https://generativelanguage.googleapis.com/v1beta"
-    models:
-      - gemini-2.0-flash
-      - gemini-2.0-pro
-      - gemini-1.5-flash
-      - gemini-1.5-pro
+The router refuses to construct stubs (`create_provider` in `crates/gateway-core/src/router/mod.rs` only accepts `IMPLEMENTED_PROVIDERS`), so a `providers:` entry referencing one fails startup with a clear error naming it:
+
+```
+Provider 'google' is not implemented; implemented providers: openai, anthropic, azure, vertex, bedrock
 ```
 
-### Custom (OpenAI-compatible, stub)
-
-- **Source**: `crates/gateway-core/src/providers/custom.rs`
-- **Name**: the user-provided provider name (e.g. `local-llama`).
-- **Status**: **Stub — not yet implemented.** Both `complete_chat` and `stream_chat` return `GatewayError::Internal("Custom provider '<name>' not yet implemented")`.
-- **Purpose**: supports any OpenAI-compatible backend (e.g. a local model server) with a **configurable model list**, unlike the fixed model lists of OpenAI/Anthropic. The `CustomProvider` is constructed with the config's `name`, `api_key`, `base_url`, and `models`.
-
-Example config (a local Ollama-style server):
-
-```yaml
-providers:
-  local-llama:
-    api_key: "no-key"
-    base_url: "http://localhost:11434/v1"
-    models:
-      - llama3
-      - mistral
-```
+The same rejection applies to runtime provider registration: rebuilding the router with an unimplemented name fails instead of installing the stub. As a result `/v1/models` only ever advertises models from implemented providers.
 
 ## Configuring providers
 

@@ -222,7 +222,7 @@
     },
     "/ready": {
       "get": {
-        "description": "Returns 200 OK when every provider responds, 503 Service Unavailable\notherwise.",
+        "description": "Probes are provider-appropriate: OpenAI via `GET {base}/models` with a\nbearer token, Anthropic via `GET {base}/v1/models` with `x-api-key`.\nProviders with no cheap liveness endpoint (Azure, Vertex, Bedrock) are\nreported as `unchecked` instead of failing the check.\n\nReturns 200 OK when every probed provider responds, 503 Service\nUnavailable otherwise.",
         "operationId": "readiness_check",
         "responses": {
           "200": {
@@ -242,7 +242,7 @@
             "description": "One or more providers unreachable"
           }
         },
-        "summary": "Readiness probe: check that all configured providers are reachable.",
+        "summary": "Readiness probe: check that every configured provider with a cheap\nliveness endpoint is reachable.",
         "tags": [
           "health"
         ]

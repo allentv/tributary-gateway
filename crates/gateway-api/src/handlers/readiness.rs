@@ -6,10 +6,51 @@ use std::sync::Arc;
 
 use crate::AppState;
 
-/// Readiness probe: check that all configured providers are reachable.
+/// Credential style a readiness probe must use.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeAuth {
+    Bearer,
+    XApiKey,
+}
+
+/// A cheap liveness probe: where to GET and how to authenticate.
+struct Probe {
+    url: String,
+    auth: ProbeAuth,
+}
+
+/// Build the liveness probe for a readiness target, or `None` when the
+/// provider has no cheap endpoint to check (reported as unchecked).
+fn probe_for(name: &str, base_url: &str) -> Option<Probe> {
+    match name {
+        "openai" => Some(Probe {
+            url: format!("{}/models", base_url.trim_end_matches('/')),
+            auth: ProbeAuth::Bearer,
+        }),
+        // Anthropic requires the /v1 prefix (normalized whether or not the
+        // configured base includes it) and `x-api-key` instead of a bearer
+        // token.
+        "anthropic" => Some(Probe {
+            url: gateway_core::providers::AnthropicProvider::endpoint_url(base_url, "models"),
+            auth: ProbeAuth::XApiKey,
+        }),
+        // Azure's models endpoint needs an `api-version` this probe doesn't
+        // carry; Vertex and Bedrock expose no models-list endpoint at all.
+        // None of them can be cheaply probed — report as unchecked.
+        _ => None,
+    }
+}
+
+/// Readiness probe: check that every configured provider with a cheap
+/// liveness endpoint is reachable.
 ///
-/// Returns 200 OK when every provider responds, 503 Service Unavailable
-/// otherwise.
+/// Probes are provider-appropriate: OpenAI via `GET {base}/models` with a
+/// bearer token, Anthropic via `GET {base}/v1/models` with `x-api-key`.
+/// Providers with no cheap liveness endpoint (Azure, Vertex, Bedrock) are
+/// reported as `unchecked` instead of failing the check.
+///
+/// Returns 200 OK when every probed provider responds, 503 Service
+/// Unavailable otherwise.
 #[cfg_attr(
     feature = "openapi",
     utoipa::path(
@@ -30,6 +71,7 @@ pub async fn readiness_check(Extension(state): Extension<Arc<AppState>>) -> (Sta
 
     let mut ready = Vec::new();
     let mut unreachable = Vec::new();
+    let mut unchecked = Vec::new();
 
     // Clone targets out of the lock — probes await inside the loop.
     let targets = state
@@ -38,10 +80,20 @@ pub async fn readiness_check(Extension(state): Extension<Arc<AppState>>) -> (Sta
         .expect("readiness_targets lock poisoned")
         .clone();
     for (name, base_url, api_key) in &targets {
-        let url = format!("{}/models", base_url.trim_end_matches('/'));
-        let mut req = client.get(&url);
+        let Some(probe) = probe_for(name, base_url) else {
+            tracing::debug!(
+                "Readiness probe for provider '{}' skipped: no cheap liveness endpoint",
+                name
+            );
+            unchecked.push(name.clone());
+            continue;
+        };
+        let mut req = client.get(&probe.url);
         if !api_key.is_empty() {
-            req = req.bearer_auth(api_key);
+            req = match probe.auth {
+                ProbeAuth::Bearer => req.bearer_auth(api_key),
+                ProbeAuth::XApiKey => req.header("x-api-key", api_key),
+            };
         }
 
         match req.send().await {
@@ -67,6 +119,7 @@ pub async fn readiness_check(Extension(state): Extension<Arc<AppState>>) -> (Sta
             Json(json!({
                 "status": "ready",
                 "providers": ready,
+                "unchecked": unchecked,
             })),
         )
     } else {
@@ -76,6 +129,7 @@ pub async fn readiness_check(Extension(state): Extension<Arc<AppState>>) -> (Sta
                 "status": "not_ready",
                 "providers": ready,
                 "unreachable": unreachable,
+                "unchecked": unchecked,
             })),
         )
     }
@@ -241,5 +295,118 @@ mod tests {
         let body = body_json(resp).await;
         let unreachable = body.get("unreachable").unwrap().as_array().unwrap();
         assert_eq!(unreachable.len(), 2);
+    }
+
+    #[test]
+    fn test_probe_for_anthropic_normalizes_v1_and_uses_x_api_key() {
+        for base in [
+            "https://api.anthropic.com",
+            "https://api.anthropic.com/v1",
+            "https://api.anthropic.com/",
+            "https://api.anthropic.com/v1/",
+        ] {
+            let probe = probe_for("anthropic", base).expect("anthropic must be probeable");
+            assert_eq!(probe.url, "https://api.anthropic.com/v1/models");
+            assert_eq!(probe.auth, ProbeAuth::XApiKey);
+        }
+    }
+
+    #[test]
+    fn test_probe_for_openai_uses_bearer_on_models() {
+        let probe = probe_for("openai", "https://api.openai.com/v1").unwrap();
+        assert_eq!(probe.url, "https://api.openai.com/v1/models");
+        assert_eq!(probe.auth, ProbeAuth::Bearer);
+    }
+
+    #[test]
+    fn test_probe_for_unprobeable_providers_is_none() {
+        for name in ["azure", "vertex", "bedrock"] {
+            assert!(
+                probe_for(name, "https://example.com").is_none(),
+                "{name} should be reported unchecked, not probed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_readiness_unchecked_provider_does_not_fail() {
+        // Vertex has no cheap liveness endpoint — an unreachable base_url
+        // must not fail the readiness check.
+        let targets = vec![(
+            "vertex".to_string(),
+            "http://192.0.2.1:1".to_string(),
+            "test-key".to_string(),
+        )];
+        let state = state_with_readiness_targets(targets).await;
+        let app = Router::new()
+            .route("/ready", axum::routing::get(readiness_check))
+            .layer(Extension(state));
+
+        let req = Request::builder()
+            .uri("/ready")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body.get("status").unwrap(), "ready");
+        let unchecked = body.get("unchecked").unwrap().as_array().unwrap();
+        assert_eq!(unchecked.len(), 1);
+        assert_eq!(unchecked[0], "vertex");
+    }
+
+    #[tokio::test]
+    async fn test_readiness_anthropic_probe_hits_v1_models_with_x_api_key() {
+        use axum::http::HeaderMap;
+
+        let seen: Arc<std::sync::Mutex<Option<(String, HeaderMap)>>> = Arc::new(std::sync::Mutex::new(None));
+        let recorder = seen.clone();
+        let probe_app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(move |req: axum::extract::Request| {
+                let recorder = recorder.clone();
+                async move {
+                    *recorder.lock().unwrap() = Some((req.uri().path().to_string(), req.headers().clone()));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, probe_app).await.unwrap();
+        });
+
+        // Base URL deliberately omits /v1 — the probe must add it.
+        let targets = vec![(
+            "anthropic".to_string(),
+            format!("http://{addr}"),
+            "probe-key".to_string(),
+        )];
+        let state = state_with_readiness_targets(targets).await;
+        let app = Router::new()
+            .route("/ready", axum::routing::get(readiness_check))
+            .layer(Extension(state));
+
+        let req = Request::builder()
+            .uri("/ready")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        assert_eq!(body.get("status").unwrap(), "ready");
+        assert_eq!(body.get("providers").unwrap()[0], "anthropic");
+
+        let (path, headers) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("probe request must reach the provider");
+        assert_eq!(path, "/v1/models");
+        assert_eq!(headers["x-api-key"].to_str().unwrap(), "probe-key");
+        assert!(headers.get("authorization").is_none());
     }
 }

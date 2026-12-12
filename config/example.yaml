@@ -92,7 +92,9 @@ providers:
 
   anthropic:
     api_key: "${ANTHROPIC_API_KEY}"
-    base_url: "https://api.anthropic.com"
+    # Anthropic's API lives under /v1; the gateway normalizes bases with or
+    # without the /v1 suffix when building request URLs.
+    base_url: "https://api.anthropic.com/v1"
     models:
       - claude-sonnet-4-20250514
       - claude-3-5-sonnet-20241022
@@ -101,14 +103,9 @@ providers:
       requests_per_minute: 60
       tokens_per_minute: 100000
 
-  google:
-    api_key: "${GOOGLE_API_KEY}"
-    base_url: "https://generativelanguage.googleapis.com/v1beta"
-    models:
-      - gemini-2.0-flash
-      - gemini-2.0-pro
-      - gemini-1.5-flash
-      - gemini-1.5-pro
+  # Only implemented providers are accepted: openai, anthropic, azure,
+  # vertex, bedrock. Configuring an unimplemented provider (google, or any
+  # custom OpenAI-compatible name) fails startup with a clear error.
 
   # Azure OpenAI — uses a deployment name instead of a model name directly.
   # Requires api_key, base_url (your Azure endpoint), deployment, and api_version.
@@ -152,14 +149,6 @@ providers:
   #     requests_per_minute: 60
   #     tokens_per_minute: 100000
 
-  # Custom OpenAI-compatible provider example
-  # local-llama:
-  #   api_key: "no-key"
-  #   base_url: "http://localhost:11434/v1"
-  #   models:
-  #     - llama3
-  #     - mistral
-
 # Routing configuration
 routing:
   # Provider used when no specific provider is requested
@@ -167,7 +156,6 @@ routing:
   # Fallback providers tried in order when the default fails
   fallback_providers:
     - anthropic
-    - google
 
 # Cache configuration
 cache:

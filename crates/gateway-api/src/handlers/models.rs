@@ -154,4 +154,58 @@ mod tests {
         // We configured openai with gpt-4 and gpt-3.5-turbo
         assert!(data.len() >= 2);
     }
+
+    fn provider_config(models: &[&str]) -> gateway_config::schema::ProviderConfig {
+        gateway_config::schema::ProviderConfig {
+            api_key: "test-key".to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            rate_limit: None,
+            deployment: None,
+            api_version: None,
+            project: None,
+            location: None,
+            access_key: None,
+            secret_key: None,
+            region: None,
+            connection_pool: None,
+            tls: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_list_models_advertises_only_implemented_providers() {
+        // Every implemented provider configured: /v1/models must only
+        // attribute models to providers with a working implementation.
+        let mut config = test_config();
+        for name in ["anthropic", "azure", "vertex", "bedrock"] {
+            config
+                .providers
+                .insert(name.to_string(), provider_config(&["placeholder-model"]));
+        }
+        let state = make_state(&config).await;
+        let app = Router::new()
+            .route("/v1/models", axum::routing::get(list_models))
+            .layer(Extension(state));
+
+        let req = Request::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+
+        assert_eq!(resp.status(), 200);
+        let body = body_json(resp).await;
+        let data = body.get("data").unwrap().as_array().unwrap();
+        assert!(!data.is_empty());
+        for model in data {
+            let owned_by = model.get("owned_by").unwrap().as_str().unwrap();
+            assert!(
+                gateway_core::router::IMPLEMENTED_PROVIDERS.contains(&owned_by),
+                "model {} advertised by unimplemented provider {}",
+                model.get("id").unwrap(),
+                owned_by
+            );
+        }
+    }
 }

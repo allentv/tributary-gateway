@@ -70,7 +70,7 @@ fn test_config() -> GatewayConfig {
     }
 }
 
-fn custom_provider_config(models: &[&str]) -> ProviderConfig {
+fn provider_config(models: &[&str]) -> ProviderConfig {
     ProviderConfig {
         api_key: "test-key".to_string(),
         base_url: "https://api.example.com/v1".to_string(),
@@ -251,31 +251,30 @@ fn test_rebuild_with_dynamic_empty_sets_matches_new() {
 #[test]
 fn test_rebuild_with_dynamic_overrides_static() {
     let mut config = test_config();
-    // Static custom-named provider (unknown names → CustomProvider, whose
-    // supported_models come from config.models)
-    config.providers.insert(
-        "legacyproxy".to_string(),
-        custom_provider_config(&["legacy-model"]),
-    );
+    let mut static_azure = provider_config(&["gpt-4o"]);
+    static_azure.base_url = "https://static.example.com".to_string();
+    config.providers.insert("azure".to_string(), static_azure);
     let mut dynamic = HashMap::new();
-    dynamic.insert(
-        "legacyproxy".to_string(),
-        custom_provider_config(&["dynamic-only-model"]),
-    );
+    let mut dynamic_azure = provider_config(&["gpt-4o"]);
+    dynamic_azure.base_url = "https://dynamic.example.com".to_string();
+    dynamic.insert("azure".to_string(), dynamic_azure);
     let removed = HashSet::new();
     let router = Router::rebuild_with_dynamic(&config, &dynamic, &removed).unwrap();
-    // Dynamic entry wins: the static model is gone, dynamic model is live.
-    assert!(!router.is_model_supported("legacy-model"));
-    assert!(router.is_model_supported("dynamic-only-model"));
+    // Dynamic entry wins: the rebuilt provider uses the dynamic config.
+    assert_eq!(
+        router.get_provider("azure").unwrap().base_url(),
+        "https://dynamic.example.com"
+    );
 }
 
 #[test]
 fn test_rebuild_with_dynamic_removed_static_gone() {
     let mut config = test_config();
-    config.providers.insert(
-        "legacy".to_string(),
-        custom_provider_config(&["legacy-model"]),
-    );
+    // An unimplemented name may sit in static config as long as it is
+    // removed before reconstruction — removal skips creation entirely.
+    config
+        .providers
+        .insert("legacy".to_string(), provider_config(&["legacy-model"]));
     let dynamic = HashMap::new();
     let removed = HashSet::from(["legacy".to_string()]);
     let router = Router::rebuild_with_dynamic(&config, &dynamic, &removed).unwrap();
@@ -290,12 +289,12 @@ fn test_rebuild_with_dynamic_removed_static_gone() {
 fn test_rebuild_with_dynamic_brand_new_provider_present() {
     let config = test_config();
     let mut dynamic = HashMap::new();
-    dynamic.insert("myproxy".to_string(), custom_provider_config(&["my-model"]));
+    dynamic.insert("azure".to_string(), provider_config(&["gpt-4o"]));
     let removed = HashSet::new();
     let router = Router::rebuild_with_dynamic(&config, &dynamic, &removed).unwrap();
-    assert!(router.available_providers().contains(&"myproxy"));
-    assert!(router.get_provider("myproxy").is_some());
-    assert!(router.is_model_supported("my-model"));
+    assert!(router.available_providers().contains(&"azure"));
+    assert!(router.get_provider("azure").is_some());
+    assert!(router.is_model_supported("gpt-4o"));
 }
 
 #[test]
@@ -303,7 +302,7 @@ fn test_rebuild_with_dynamic_default_resolution_intact() {
     let config = test_config();
     // Dynamic set omits the default provider entirely
     let mut dynamic = HashMap::new();
-    dynamic.insert("myproxy".to_string(), custom_provider_config(&["my-model"]));
+    dynamic.insert("azure".to_string(), provider_config(&["gpt-4o"]));
     let removed = HashSet::new();
     let router = Router::rebuild_with_dynamic(&config, &dynamic, &removed).unwrap();
     assert_eq!(router.default_provider_name(), "openai");
@@ -346,21 +345,64 @@ fn test_rebuild_with_dynamic_removed_default_errors() {
 #[test]
 fn test_rebuild_with_registry_round_trip() {
     let mut config = test_config();
-    config.providers.insert(
-        "legacy".to_string(),
-        custom_provider_config(&["legacy-model"]),
-    );
+    config
+        .providers
+        .insert("legacy".to_string(), provider_config(&["legacy-model"]));
     let registry = ProviderRegistry::new(&config.providers);
     // Runtime CRUD: remove a static provider, add a dynamic one
     registry.remove("legacy").unwrap();
-    registry
-        .add("myproxy", custom_provider_config(&["my-model"]))
-        .unwrap();
+    registry.add("azure", provider_config(&["gpt-4o"])).unwrap();
     let (dynamic, removed) = registry.rebuild_args();
     let router = Router::rebuild_with_dynamic(&config, &dynamic, &removed).unwrap();
     assert!(!router.available_providers().contains(&"legacy"));
-    assert!(router.available_providers().contains(&"myproxy"));
-    assert!(router.is_model_supported("my-model"));
+    assert!(router.available_providers().contains(&"azure"));
+    assert!(router.is_model_supported("gpt-4o"));
     // Default resolution intact
     assert_eq!(router.default_provider_name(), "openai");
+}
+
+// ── unimplemented providers are rejected ───────────────────────────
+
+#[test]
+fn test_router_rejects_google_stub() {
+    let mut config = test_config();
+    config
+        .providers
+        .insert("google".to_string(), provider_config(&["gemini-2.0-flash"]));
+    let err = Router::new(&config).err().unwrap();
+    assert!(
+        matches!(&err, GatewayError::Configuration(msg)
+            if msg.contains("google") && msg.contains("not implemented")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn test_router_rejects_unknown_provider_name() {
+    let mut config = test_config();
+    config
+        .providers
+        .insert("local-llama".to_string(), provider_config(&["llama3"]));
+    let err = Router::new(&config).err().unwrap();
+    assert!(
+        matches!(&err, GatewayError::Configuration(msg)
+            if msg.contains("local-llama") && msg.contains("not implemented")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn test_rebuild_rejects_unimplemented_dynamic_provider() {
+    let config = test_config();
+    let mut dynamic = HashMap::new();
+    dynamic.insert("myproxy".to_string(), provider_config(&["my-model"]));
+    let removed = HashSet::new();
+    let err = Router::rebuild_with_dynamic(&config, &dynamic, &removed)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&err, GatewayError::Configuration(msg)
+            if msg.contains("myproxy") && msg.contains("not implemented")),
+        "unexpected error: {err:?}"
+    );
 }
