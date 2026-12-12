@@ -268,6 +268,53 @@ impl KeyRateLimiter {
 
 // ===== Cache =====
 
+/// A stored handler response: the raw body plus the status and content type
+/// needed to replay it verbatim.
+///
+/// The handler emits the provider's own chat-completion envelope, which is
+/// deliberately never re-serialized through [`ChatResponse`]: a cache hit
+/// returns exactly the bytes the client received on the miss path.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedResponse {
+    /// HTTP status code the handler returned.
+    pub status: u16,
+    /// `Content-Type` the handler returned, if any.
+    pub content_type: Option<String>,
+    /// Raw response body, stored base64-encoded so the JSON entry stays compact.
+    #[serde(with = "base64_body")]
+    pub body: Bytes,
+}
+
+/// Serde codec storing raw response bytes base64-encoded inside the JSON
+/// cache entry.
+mod base64_body {
+    use bytes::Bytes;
+    use serde::Deserialize;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&base64_url::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        base64_url::decode(&encoded)
+            .map(Bytes::from)
+            .map_err(|e| serde::de::Error::custom(e.to_string()))
+    }
+}
+
+/// Effective TTL of the `response` cache instance, mirroring the backend
+/// resolution in `CacheInstances::response_backend`: the named
+/// `instances.response` entry wins wholesale, otherwise the flat
+/// `ttl_seconds` applies. `0` (no expiry) maps to `None`.
+fn response_ttl(config: &gateway_config::schema::CacheConfig) -> Option<Duration> {
+    let seconds = config
+        .instances
+        .get("response")
+        .map_or(config.ttl_seconds, |inst| inst.ttl_seconds);
+    (seconds > 0).then_some(Duration::from_secs(seconds))
+}
+
 /// Chat response cache backed by a pluggable [`CacheBackend`].
 ///
 /// Wraps the backend resolved for the `response` cache instance by
@@ -276,6 +323,10 @@ impl KeyRateLimiter {
 /// changing.
 pub struct ChatCache {
     backend: Arc<dyn CacheBackend>,
+    /// Configured TTL passed to every store. `None` defers to the backend's
+    /// own default (backends honor their configured `ttl_seconds` themselves,
+    /// which covers wiring that builds the cache from a pre-built backend).
+    ttl: Option<Duration>,
 }
 
 impl ChatCache {
@@ -286,14 +337,16 @@ impl ChatCache {
     /// an `instances.response` entry wins wholesale, otherwise the legacy
     /// flat `CacheConfig` fields select the backend (in-memory by default).
     pub async fn new(config: &gateway_config::schema::CacheConfig) -> Result<Self, CacheError> {
-        crate::cache::CacheInstances::response_backend(config)
-            .await
-            .map(|backend| Self { backend })
+        let backend = crate::cache::CacheInstances::response_backend(config).await?;
+        Ok(Self {
+            backend,
+            ttl: response_ttl(config),
+        })
     }
 
     /// Wrap an already-constructed backend (used by tests and custom wiring).
     pub fn from_backend(backend: Arc<dyn CacheBackend>) -> Self {
-        Self { backend }
+        Self { backend, ttl: None }
     }
 
     /// Generate a cache key from a chat request
@@ -311,11 +364,14 @@ impl ChatCache {
 
         request.temperature.map(|t| t.to_bits()).hash(&mut hasher);
         request.max_tokens.hash(&mut hasher);
+        // Streaming responses are never stored, but hash the flag anyway so a
+        // streaming and a non-streaming request can never collide on a key.
+        request.stream.hash(&mut hasher);
 
         format!("chat:{:x}", hasher.finish())
     }
 
-    /// Get a cached response if available
+    /// Get the raw stored bytes for a request, if any.
     pub async fn get(&self, request: &ChatRequest) -> Option<Bytes> {
         let key = Self::cache_key(request);
         match self.backend.get(&key).await {
@@ -331,12 +387,59 @@ impl ChatCache {
         }
     }
 
-    /// Store a response in the cache
+    /// Get a cached handler response, decoding the stored envelope.
+    ///
+    /// Entries in any other format (e.g. written by the legacy [`ChatCache::put`]
+    /// path) or corrupt data count as a miss.
+    pub async fn get_cached(&self, request: &ChatRequest) -> Option<CachedResponse> {
+        let key = Self::cache_key(request);
+        match self.backend.get(&key).await {
+            Ok(Some(bytes)) => match serde_json::from_slice::<CachedResponse>(&bytes) {
+                Ok(cached) => {
+                    debug!("Cache hit for key: {}", key);
+                    Some(cached)
+                }
+                Err(e) => {
+                    warn!(
+                        "Cache entry for key {} is not a cached response: {}",
+                        key, e
+                    );
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                warn!("Cache get failed for key {}: {}", key, e);
+                None
+            }
+        }
+    }
+
+    /// Serialize a [`ChatResponse`] and store it (legacy path used by [`CacheLayer`]).
     pub async fn put(&self, request: &ChatRequest, response: &ChatResponse) {
         let key = Self::cache_key(request);
         debug!("Cache put for key: {}", key);
         if let Ok(bytes) = serde_json::to_vec(response) {
-            self.backend.set(&key, Bytes::from(bytes), None).await.ok();
+            self.backend
+                .set(&key, Bytes::from(bytes), self.ttl)
+                .await
+                .ok();
+        }
+    }
+
+    /// Store a raw handler response (status, content-type, body) so a hit
+    /// can replay exactly what the handler produced, with the configured TTL.
+    pub async fn put_cached(&self, request: &ChatRequest, response: &CachedResponse) {
+        let key = Self::cache_key(request);
+        debug!("Cache put for key: {}", key);
+        match serde_json::to_vec(response) {
+            Ok(bytes) => {
+                self.backend
+                    .set(&key, Bytes::from(bytes), self.ttl)
+                    .await
+                    .ok();
+            }
+            Err(e) => warn!("Failed to encode cached response for key {}: {}", key, e),
         }
     }
 
@@ -512,7 +615,8 @@ mod tests {
     use super::cache_layer::CacheLayer;
     use super::cost_meter_layer::CostMeterLayer;
     use super::rate_limit_layer::RateLimitLayer;
-    use super::{AuthValidator, ChatCache, CostMeter, ProviderName, ProviderRateLimiter};
+    use super::{AuthValidator, CachedResponse, ChatCache, CostMeter, ProviderName, ProviderRateLimiter, response_ttl};
+    use crate::cache::{CacheBackend, CacheError, CacheStats};
     use crate::types::{ChatRequest, ChatResponse, TokenUsage};
     use axum::{
         body::Body,
@@ -520,11 +624,14 @@ mod tests {
         http::{StatusCode, header},
         response::Response,
     };
+    use bytes::Bytes;
     use gateway_config::schema::*;
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tower::Layer;
     use tower::ServiceExt;
     use tower::service_fn;
@@ -685,6 +792,150 @@ mod tests {
         cache.clear().await;
 
         assert!(cache.get(&request).await.is_none());
+    }
+
+    /// Envelope shaped like what the gateway handler stores.
+    fn cached_response() -> CachedResponse {
+        CachedResponse {
+            status: 200,
+            content_type: Some("application/json; charset=utf-8".to_string()),
+            body: Bytes::from_static(br#"{"object":"chat.completion"}"#),
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_response_round_trip_preserves_body_and_content_type() {
+        let config = CacheConfig {
+            enabled: true,
+            ttl_seconds: 60,
+            max_size: 100,
+            ..Default::default()
+        };
+        let cache = ChatCache::new(&config).await.unwrap();
+        let request = test_request("gpt-4");
+
+        assert!(cache.get_cached(&request).await.is_none());
+
+        let original = cached_response();
+        cache.put_cached(&request, &original).await;
+
+        let hit = cache.get_cached(&request).await.expect("cache hit");
+        assert_eq!(hit.status, 200);
+        assert_eq!(
+            hit.content_type.as_deref(),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(hit.body, original.body);
+    }
+
+    #[tokio::test]
+    async fn cache_key_separates_streaming_requests() {
+        let config = CacheConfig {
+            enabled: true,
+            ttl_seconds: 60,
+            max_size: 100,
+            ..Default::default()
+        };
+        let cache = ChatCache::new(&config).await.unwrap();
+
+        let mut stream = test_request("gpt-4");
+        stream.stream = true;
+        let non_stream = test_request("gpt-4");
+
+        cache.put_cached(&stream, &cached_response()).await;
+        assert!(cache.get_cached(&stream).await.is_some());
+        assert!(
+            cache.get_cached(&non_stream).await.is_none(),
+            "a streaming entry must not be visible under the non-streaming key"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_ttl_mirrors_backend_resolution() {
+        let flat = CacheConfig {
+            enabled: true,
+            ttl_seconds: 60,
+            max_size: 100,
+            ..Default::default()
+        };
+        assert_eq!(response_ttl(&flat), Some(Duration::from_secs(60)));
+
+        let no_expiry = CacheConfig {
+            ttl_seconds: 0,
+            ..Default::default()
+        };
+        assert_eq!(response_ttl(&no_expiry), None);
+
+        let mut with_instance = CacheConfig {
+            ttl_seconds: 60,
+            ..Default::default()
+        };
+        with_instance.instances.insert(
+            "response".to_string(),
+            CacheInstanceConfig {
+                ttl_seconds: 120,
+                ..Default::default()
+            },
+        );
+        assert_eq!(response_ttl(&with_instance), Some(Duration::from_secs(120)));
+    }
+
+    /// Backend that records the TTL of every `set` call it receives.
+    #[derive(Debug, Default)]
+    struct TtlRecordingBackend {
+        set_ttls: Mutex<Vec<Option<Duration>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CacheBackend for TtlRecordingBackend {
+        async fn get(&self, _key: &str) -> Result<Option<Bytes>, CacheError> {
+            Ok(None)
+        }
+
+        async fn set(&self, _key: &str, _value: Bytes, ttl: Option<Duration>) -> Result<(), CacheError> {
+            self.set_ttls.lock().unwrap().push(ttl);
+            Ok(())
+        }
+
+        async fn delete(&self, _key: &str) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+
+        async fn exists(&self, _key: &str) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+
+        async fn increment(&self, _key: &str) -> Result<u64, CacheError> {
+            Ok(0)
+        }
+
+        async fn clear(&self) -> Result<(), CacheError> {
+            Ok(())
+        }
+
+        fn stats(&self) -> CacheStats {
+            CacheStats::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn put_passes_configured_ttl_to_backend() {
+        let backend = Arc::new(TtlRecordingBackend::default());
+        let cache = ChatCache {
+            backend: backend.clone(),
+            ttl: Some(Duration::from_secs(60)),
+        };
+        let request = test_request("gpt-4");
+
+        cache.put_cached(&request, &cached_response()).await;
+        cache.put(&request, &test_response()).await;
+
+        let ttls = backend.set_ttls.lock().unwrap();
+        assert_eq!(ttls.len(), 2);
+        assert!(
+            ttls.iter().all(|ttl| *ttl == Some(Duration::from_secs(60))),
+            "both put paths must pass the configured TTL, got {ttls:?}"
+        );
     }
 
     #[test]

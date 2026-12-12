@@ -17,6 +17,9 @@ pub struct RedisCache {
     client: Client,
     key_prefix: String,
     enabled: bool,
+    /// Configured default TTL (`config.ttl_seconds`; `0` = no expiry), applied
+    /// whenever a `set` call doesn't pass an explicit TTL.
+    default_ttl: Option<Duration>,
 }
 
 impl RedisCache {
@@ -54,6 +57,7 @@ impl RedisCache {
             client,
             key_prefix: config.key_prefix.clone(),
             enabled: config.enabled,
+            default_ttl: (config.ttl_seconds > 0).then_some(Duration::from_secs(config.ttl_seconds)),
         })
     }
 
@@ -64,6 +68,15 @@ impl RedisCache {
             format!("{}{}", self.key_prefix, key)
         }
     }
+}
+
+/// Effective TTL in seconds for a `SET`: the call's explicit TTL wins,
+/// otherwise the backend's configured `ttl_seconds`. `None` (or zero seconds)
+/// means the key never expires.
+fn resolve_expiry(ttl: Option<Duration>, default_ttl: Option<Duration>) -> Option<i64> {
+    ttl.or(default_ttl)
+        .map(|d| d.as_secs() as i64)
+        .filter(|secs| *secs > 0)
 }
 
 #[async_trait::async_trait]
@@ -86,7 +99,7 @@ impl CacheBackend for RedisCache {
             return Ok(());
         }
         let fk = self.full_key(key);
-        let expiry = ttl.map(|d| Expiration::EX(d.as_secs() as i64));
+        let expiry = resolve_expiry(ttl, self.default_ttl).map(Expiration::EX);
         let _: () = self
             .client
             .set(fk, value, expiry, None, false)
@@ -174,6 +187,33 @@ impl CacheBackend for RedisCache {
 mod tests {
     use super::*;
     use crate::cache::backend::CacheBackend;
+
+    #[test]
+    fn expiry_prefers_call_ttl_over_backend_default() {
+        assert_eq!(
+            resolve_expiry(Some(Duration::from_secs(30)), Some(Duration::from_secs(60))),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn expiry_falls_back_to_backend_default() {
+        // The facade passes `None` when it has no config of its own; the
+        // configured ttl_seconds must still reach Redis.
+        assert_eq!(
+            resolve_expiry(None, Some(Duration::from_secs(60))),
+            Some(60)
+        );
+    }
+
+    #[test]
+    fn expiry_without_ttl_never_expires() {
+        assert_eq!(resolve_expiry(None, None), None);
+        assert_eq!(
+            resolve_expiry(Some(Duration::ZERO), Some(Duration::ZERO)),
+            None
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires running Redis"]
