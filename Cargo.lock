@@ -1737,6 +1737,7 @@ dependencies = [
  "hex",
  "mime_guess",
  "opentelemetry",
+ "rand 0.8.8",
  "reqwest",
  "rust-embed",
  "rustls-pemfile",

@@ -35,7 +35,7 @@ See `openspec/changes/playground-ui/` for the active change.
 
 #### Requirement: Local user accounts
 - The gateway MUST support simple local users (username, email, bcrypt password) stored in SQLite.
-- A default admin user (`admin`/`changeme`) MUST be created on first startup.
+- On first startup (empty user store) a default admin user MUST be created with a randomly generated password, printed exactly once to stdout; no fixed default credential may exist.
 - Login endpoint: `POST /v1/auth/login` returns a session token (JWT, 24h expiry).
 - The playground MUST redirect to `/ui/login` if no valid session exists.
 

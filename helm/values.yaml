@@ -47,7 +47,10 @@ gateway:
       timeoutSeconds: 3
       failureThreshold: 3
 
-  # Extra environment variables
+  # Extra environment variables. GATEWAY_JWT_SECRET is required — the gateway
+  # refuses to start without it. Example:
+  #   env:
+  #     GATEWAY_JWT_SECRET: <output of: openssl rand -hex 32>
   env: []
 
 hpa:

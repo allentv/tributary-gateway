@@ -25,6 +25,7 @@ chrono.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
 bcrypt.workspace = true
+rand.workspace = true
 rust-embed.workspace = true
 sha2.workspace = true
 hex.workspace = true

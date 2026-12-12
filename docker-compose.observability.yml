@@ -123,6 +123,8 @@ services:
       - "8080:8080"
     environment:
       - RUST_LOG=info,gateway_api=debug,gateway_core=debug
+      # Local test stack only — never deploy this value.
+      - GATEWAY_JWT_SECRET=local-observability-stack-only-secret
     volumes:
       - ./config/observability/gateway-observability.yaml:/app/config/gateway-observability.yaml:ro
     command: ["--config", "/app/config/gateway-observability.yaml"]

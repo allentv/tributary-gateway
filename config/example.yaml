@@ -271,12 +271,13 @@ metering:
     - cost_estimate
 # Authentication configuration
 auth:
-  # Accepted API keys for incoming requests. Empty list = open mode: requests
-  # without a key pass; unknown keys are rejected with 401.
+  # Accepted API keys for incoming requests. Requests are only accepted when
+  # they present a valid key (or session JWT) — see `required` below.
   # api_keys:
   #   - "sk-gateway-1"
-  # Reject requests without a key when true (default: false)
-  required: false
+  # Fail closed: reject any request with no valid credential (default: true).
+  # Setting false enables open mode — every unauthenticated caller is trusted.
+  required: true
   # Optional per-key request rate limit
   # rate_limit:
   #   requests_per_minute: 60

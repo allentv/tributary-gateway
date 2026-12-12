@@ -110,11 +110,13 @@ usage_telemetry:
 metering:
   enabled: false
 auth:
-  # API keys accepted for incoming requests. Empty = open mode: requests
-  # without a key pass; unknown keys are rejected with 401.
+  # API keys accepted for incoming requests. With `required: true` any request
+  # that presents no valid credential (API key or session JWT) is rejected 401.
   api_keys: []
-  # Reject requests without a key when true.
-  required: false
+  # Fail closed. Setting this to false puts the gateway in open mode where
+  # every unauthenticated caller is fully trusted — never do that on a
+  # shared network; use it only for local experiments.
+  required: true
 
 # Storage/persistence configuration
 storage:

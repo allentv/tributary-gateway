@@ -1,3 +1,4 @@
+use rand::Rng;
 use std::sync::Arc;
 
 use gateway_config::schema::{GatewayConfig, PolicyEngineType};
@@ -128,9 +129,18 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
         config.auth.required,
     ));
 
-    // Create JWT manager
-    let jwt_secret =
-        std::env::var("GATEWAY_JWT_SECRET").unwrap_or_else(|_| "gateway-jwt-secret-change-in-production".to_string());
+    // Create JWT manager — refuse to boot with a forgeable signing secret.
+    let jwt_secret = std::env::var("GATEWAY_JWT_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "gateway-jwt-secret-change-in-production")
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "GATEWAY_JWT_SECRET is not set (or is still the known placeholder). \
+                 Refusing to start with a forgeable JWT secret. \
+                 Set it to a random value, e.g.: export GATEWAY_JWT_SECRET=$(openssl rand -hex 32)"
+            )
+        })?;
     let jwt = Arc::new(gateway_core::auth::jwt::JwtManager::new(
         jwt_secret.as_bytes(),
         24,
@@ -171,7 +181,13 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
         // Bootstrap default admin user on first startup
         match gateway_core::user_store::UserStore::list_users(pool).await {
             Ok(users) if users.is_empty() => {
-                let hash = bcrypt::hash("changeme", 12).expect("Failed to hash default admin password");
+                // First run: mint a random admin password; show it exactly once on stdout.
+                const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+                let mut rng = rand::thread_rng();
+                let admin_password: String = (0..24)
+                    .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+                    .collect();
+                let hash = bcrypt::hash(&admin_password, 12).expect("Failed to hash bootstrap admin password");
                 match gateway_core::user_store::UserStore::create_user(
                     pool,
                     "admin@tributaryproxy.com",
@@ -183,9 +199,15 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
                 .await
                 {
                     Ok(_) => {
-                        tracing::warn!("Created default admin user (admin/changeme). CHANGE THE PASSWORD IMMEDIATELY.")
+                        tracing::warn!("Created bootstrap admin user; password shown once on stdout");
+                        eprintln!(
+                            "\n[bootstrap] first run — admin credentials (shown once):\n\
+                             [bootstrap]   user:     admin@tributaryproxy.com\n\
+                             [bootstrap]   password: {admin_password}\n\
+                             [bootstrap] Log in and change this password immediately.\n"
+                        );
                     }
-                    Err(e) => tracing::error!("Failed to create default admin user: {}", e),
+                    Err(e) => tracing::error!("Failed to create bootstrap admin user: {}", e),
                 }
             }
             Ok(_) => tracing::info!("Users table has existing users, skipping admin bootstrap"),
