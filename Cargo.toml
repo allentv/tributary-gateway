@@ -63,3 +63,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1"
 openidconnect = { version = "4.1.0", default-features = false, features = ["reqwest", "rustls-tls"] }
 saml-rs = { version = "0.8.0", default-features = false, features = ["crypto-rustcrypto"] }
+
+# Dev profile: line-tables-only keeps usable backtraces; deps carry no debuginfo.
+# Cuts codegen and link time for test binaries; shrinks target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
