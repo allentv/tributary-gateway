@@ -150,6 +150,8 @@ async fn test_resolve_provider_known_model_default() {
             role: crate::types::Role::User,
             content: "Hello".to_string(),
             name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }],
         model: "gpt-4".to_string(),
         max_tokens: None,
@@ -158,6 +160,7 @@ async fn test_resolve_provider_known_model_default() {
         provider: None,
         tools: None,
         tool_calls: None,
+        tool_choice: None,
     };
     let result = router.route(request).await;
     assert!(!matches!(result, Err(GatewayError::ProviderNotFound(_))));
@@ -172,6 +175,8 @@ async fn test_resolve_provider_explicit_provider() {
             role: crate::types::Role::User,
             content: "Hello".to_string(),
             name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }],
         model: "claude-3-opus-20240229".to_string(),
         max_tokens: None,
@@ -180,6 +185,7 @@ async fn test_resolve_provider_explicit_provider() {
         provider: Some("anthropic".to_string()),
         tools: None,
         tool_calls: None,
+        tool_choice: None,
     };
     let result = router.route(request).await;
     assert!(!matches!(result, Err(GatewayError::ProviderNotFound(_))));
@@ -194,6 +200,8 @@ async fn test_resolve_provider_fallback_for_unsupported_model() {
             role: crate::types::Role::User,
             content: "Hello".to_string(),
             name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }],
         model: "claude-3-opus-20240229".to_string(),
         max_tokens: None,
@@ -202,6 +210,7 @@ async fn test_resolve_provider_fallback_for_unsupported_model() {
         provider: None,
         tools: None,
         tool_calls: None,
+        tool_choice: None,
     };
     let result = router.route(request).await;
     assert!(!matches!(result, Err(GatewayError::ProviderNotFound(_))));
@@ -216,6 +225,8 @@ async fn test_resolve_provider_unknown_model_no_fallback() {
             role: crate::types::Role::User,
             content: "Hello".to_string(),
             name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }],
         model: "nonexistent-model".to_string(),
         max_tokens: None,
@@ -224,6 +235,7 @@ async fn test_resolve_provider_unknown_model_no_fallback() {
         provider: None,
         tools: None,
         tool_calls: None,
+        tool_choice: None,
     };
     let result = router.route(request).await;
     match result {
@@ -311,6 +323,8 @@ fn test_rebuild_with_dynamic_default_resolution_intact() {
             role: crate::types::Role::User,
             content: "Hello".to_string(),
             name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }],
         model: "gpt-4".to_string(),
         max_tokens: None,
@@ -319,6 +333,7 @@ fn test_rebuild_with_dynamic_default_resolution_intact() {
         provider: None,
         tools: None,
         tool_calls: None,
+        tool_choice: None,
     };
     // Default (openai) still resolves for its own model
     assert_eq!(router.resolve_provider(&request).unwrap(), "openai");
