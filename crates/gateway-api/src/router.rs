@@ -149,8 +149,10 @@ pub fn build_router(state: Arc<AppState>) -> axum::Router {
                     require_admin_key,
                 )),
         )
-        // Playground UI
+        // Playground UI (both /ui and /ui/ — a bare wildcard 404s on the
+        // trailing-slash form, and index.html links assets relatively)
         .route("/ui", get(ui::serve_ui))
+        .route("/ui/", get(ui::serve_ui))
         .route("/ui/*path", get(ui::serve_ui_path))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
@@ -226,5 +228,23 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Regression: `/ui/` 404'd (wildcard doesn't match the bare trailing
+    /// slash), and the page only rendered when its assets resolved under
+    /// `/ui/*` — both forms must serve the playground HTML.
+    #[tokio::test]
+    async fn ui_serves_html_at_both_slash_forms() {
+        let state = make_state(&test_config()).await;
+        let app = build_router(state);
+
+        for uri in ["/ui", "/ui/"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "GET {uri}");
+        }
     }
 }

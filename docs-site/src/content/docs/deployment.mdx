@@ -12,7 +12,7 @@ docker run -d \
   -p 8080:8080 \
   -e OPENAI_API_KEY=sk-your-key \
   -e ANTHROPIC_API_KEY=sk-ant-your-key \
-  ghcr.io/allentv/ai-gateway:latest
+  ghcr.io/allentv/tributary-gateway:latest
 ```
 
 ### Docker Compose
@@ -33,11 +33,11 @@ docker compose up -d
 For AWS environments, use the Amazon Linux-based image:
 
 ```bash
-docker build -f Dockerfile.amazonlinux -t ai-gateway:al2023 .
+docker build -f Dockerfile.amazonlinux -t tributary-gateway:al2023 .
 docker run -d -p 8080:8080 \
   -e OPENAI_API_KEY=sk-your-key \
   -e ANTHROPIC_API_KEY=sk-ant-your-key \
-  ai-gateway:al2023
+  tributary-gateway:al2023
 ```
 
 ## Binary releases
@@ -61,27 +61,27 @@ Download from [GitHub Releases](https://github.com/allentv/tributary-gateway/rel
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ai-gateway
+  name: tributary-gateway
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app: ai-gateway
+      app: tributary-gateway
   template:
     metadata:
       labels:
-        app: ai-gateway
+        app: tributary-gateway
     spec:
       containers:
       - name: gateway
-        image: ghcr.io/allentv/ai-gateway:latest
+        image: ghcr.io/allentv/tributary-gateway:latest
         ports:
         - containerPort: 8080
         env:
         - name: OPENAI_API_KEY
           valueFrom:
             secretKeyRef:
-              name: ai-gateway-secrets
+              name: tributary-gateway-secrets
               key: openai-api-key
         livenessProbe:
           httpGet:

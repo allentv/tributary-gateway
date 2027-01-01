@@ -60,7 +60,7 @@ gateway-config/
 ### `TelemetryConfig`
 - `enabled: bool` (default: false)
 - `endpoint: Option<String>`
-- `service_name: String` (default: "ai-gateway")
+- `service_name: String` (default: "tributary-gateway")
 
 ### `MeteringConfig`
 - `enabled: bool` (default: false)

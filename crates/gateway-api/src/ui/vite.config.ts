@@ -8,5 +8,8 @@ export default defineConfig({
     emptyOutDir: true,
     assetsInlineLimit: 0,
   },
-  base: './',
+  // Assets are served from /ui/* by the gateway; absolute base so index.html
+  // works at both /ui and /ui/ (a relative './' base resolves to /assets/*,
+  // which is auth-protected and 401s → blank page).
+  base: '/ui/',
 });

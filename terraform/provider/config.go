@@ -123,7 +123,7 @@ func (m *ConfigManager) load() error {
 				},
 				Telemetry: TelemetryConfig{
 					Enabled:     false,
-					ServiceName: "ai-gateway",
+					ServiceName: "tributary-gateway",
 				},
 			}
 			return nil

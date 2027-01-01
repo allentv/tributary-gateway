@@ -37,11 +37,15 @@ export function Chat() {
   const messagesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    apiJson<{ models?: string[]; data?: string[] }>('/v1/models')
+    // /v1/models returns OpenAI-shaped objects ({id, owned_by}); older
+    // responses used plain strings. Render id, never String(object).
+    apiJson<{ models?: (string | { id?: string })[]; data?: (string | { id?: string })[] }>(
+      '/v1/models',
+    )
       .then((data) => {
-        const list = (data.models || data.data || []).map((m) =>
-          typeof m === 'string' ? m : String(m),
-        );
+        const list = (data.models || data.data || [])
+          .map((m) => (typeof m === 'string' ? m : m?.id || ''))
+          .filter(Boolean);
         setModels(list);
         if (list.length && !model) setModel(list[0]);
       })

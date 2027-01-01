@@ -28,7 +28,7 @@ cache:
 
 telemetry:
   enabled: true
-  service_name: "ai-gateway"
+  service_name: "tributary-gateway"
   otlp_endpoint: "http://otel-collector:4317"
 
 metering:

@@ -81,5 +81,5 @@ resource "tributary_cache" "production" {
 # Telemetry with OTLP
 resource "tributary_telemetry" "production" {
   enabled      = true
-  service_name = "ai-gateway-production"
+  service_name = "tributary-gateway-production"
 }

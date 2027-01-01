@@ -510,7 +510,7 @@
   "refresh": "30s",
   "schemaVersion": 39,
   "tags": [
-    "ai-gateway",
+    "tributary-gateway",
     "otel"
   ],
   "templating": {
@@ -541,8 +541,8 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "AI Gateway",
-  "uid": "ai-gateway-otel",
+  "title": "Tributary Gateway",
+  "uid": "tributary-gateway-otel",
   "version": 1,
   "weekStart": ""
 }

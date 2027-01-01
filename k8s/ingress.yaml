@@ -1,9 +1,9 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: ai-gateway
+  name: tributary-gateway
   labels:
-    app: ai-gateway
+    app: tributary-gateway
 spec:
   ingressClassName: nginx
   rules:
@@ -14,6 +14,6 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: ai-gateway
+                name: tributary-gateway
                 port:
                   name: http

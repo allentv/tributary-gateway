@@ -9,7 +9,7 @@ fn test_telemetry_config_defaults() {
     let config = crate::schema::TelemetryConfig::default();
     assert!(!config.enabled);
     assert!(config.endpoint.is_none());
-    assert_eq!(config.service_name, "ai-gateway");
+    assert_eq!(config.service_name, "tributary-gateway");
     assert_eq!(config.protocol, "grpc");
     assert!(config.headers.is_empty());
 }

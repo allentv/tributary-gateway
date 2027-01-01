@@ -41,7 +41,7 @@ tributary-gateway/
 
 ### Rust Edition
 
-- **Edition**: 2021
+- **Edition**: 2024
 
 ### Formatting
 
@@ -375,7 +375,7 @@ These are critical for this codebase — the gateway is heavily async with tokio
 2. **Explore the codebase**: Use `read_file`, `search_files`, and `list_files` to understand the project structure
 3. **Check existing code**: Look for similar patterns and implementations
 4. **Implement changes**: Make changes following the code style and conventions
-5. **Test changes**: Run `mise run test` to verify changes (89 tests across workspace)
+5. **Test changes**: Run `mise run test` to verify changes (the full workspace test suite)
 6. **Lint and format**: Run `mise run lint` and `mise run fmt` to ensure code quality
 7. **Commit changes**: Follow the project's commit message conventions
 

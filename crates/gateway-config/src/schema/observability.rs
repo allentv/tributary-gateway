@@ -182,7 +182,7 @@ fn default_protocol() -> String {
 }
 
 fn default_service_name() -> String {
-    "ai-gateway".to_string()
+    "tributary-gateway".to_string()
 }
 
 /// Metering configuration
@@ -432,7 +432,7 @@ mod tests {
         let cfg = TelemetryConfig::default();
         assert!(!cfg.enabled);
         assert!(cfg.endpoint.is_none());
-        assert_eq!(cfg.service_name, "ai-gateway");
+        assert_eq!(cfg.service_name, "tributary-gateway");
         assert_eq!(cfg.protocol, "grpc");
         assert!(cfg.headers.is_empty());
     }

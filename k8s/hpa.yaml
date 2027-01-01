@@ -1,14 +1,14 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: ai-gateway
+  name: tributary-gateway
   labels:
-    app: ai-gateway
+    app: tributary-gateway
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: ai-gateway
+    name: tributary-gateway
   minReplicas: 2
   maxReplicas: 10
   metrics:

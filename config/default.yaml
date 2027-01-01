@@ -89,7 +89,7 @@ telemetry:
   enabled: false
   # OTLP endpoint URL (optional, default: http://localhost:4317)
   # endpoint: "http://localhost:4317"
-  service_name: "ai-gateway"
+  service_name: "tributary-gateway"
   # Transport protocol: "grpc" (default) or "http"
   protocol: "grpc"
   # Extra headers sent with every OTLP export request.

@@ -2,7 +2,7 @@
 
 gateway:
   image:
-    repository: ghcr.io/allentv/ai-gateway
+    repository: ghcr.io/allentv/tributary-gateway
     tag: "latest"
     pullPolicy: IfNotPresent
 

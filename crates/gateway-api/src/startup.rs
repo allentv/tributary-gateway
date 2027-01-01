@@ -224,7 +224,7 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
                 let hash = bcrypt::hash(&admin_password, 12).expect("Failed to hash bootstrap admin password");
                 match gateway_core::user_store::UserStore::create_user(
                     pool,
-                    "admin@tributaryproxy.com",
+                    "admin@example.com",
                     Some(&hash),
                     "Admin",
                     "admin",
@@ -236,7 +236,7 @@ pub async fn init_state(config: &GatewayConfig) -> anyhow::Result<Arc<AppState>>
                         tracing::warn!("Created bootstrap admin user; password shown once on stdout");
                         eprintln!(
                             "\n[bootstrap] first run — admin credentials (shown once):\n\
-                             [bootstrap]   user:     admin@tributaryproxy.com\n\
+                             [bootstrap]   user:     admin@example.com\n\
                              [bootstrap]   password: {admin_password}\n\
                              [bootstrap] Log in and change this password immediately.\n"
                         );

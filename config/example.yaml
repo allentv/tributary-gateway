@@ -236,8 +236,8 @@ telemetry:
   enabled: false
   # OTLP endpoint URL (optional, default: http://localhost:4317)
   # endpoint: "http://localhost:4317"
-  # Service name for traces and metrics (default: "ai-gateway")
-  service_name: "ai-gateway"
+  # Service name for traces and metrics (default: "tributary-gateway")
+  service_name: "tributary-gateway"
   # Transport protocol: "grpc" (default) or "http"
   # Use "http" for OTLP/HTTP collectors (commonly port 4318)
   protocol: "grpc"

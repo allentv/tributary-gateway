@@ -50,7 +50,7 @@ data:
   dashboards.yaml: |
     apiVersion: 1
     providers:
-      - name: "AI Gateway"
+      - name: "Tributary Gateway"
         orgId: 1
         folder: "Gateway"
         type: file
@@ -241,7 +241,7 @@ data:
     \ 100\",\n          \"legendFormat\": \"Error rate\",\n          \"range\": true,\n\
     \          \"refId\": \"A\"\n        }\n      ],\n      \"title\": \"Error rate\"\
     ,\n      \"type\": \"timeseries\"\n    }\n  ],\n  \"refresh\": \"30s\",\n  \"\
-    schemaVersion\": 39,\n  \"tags\": [\n    \"ai-gateway\",\n    \"otel\"\n  ],\n\
+    schemaVersion\": 39,\n  \"tags\": [\n    \"tributary-gateway\",\n    \"otel\"\n  ],\n\
     \  \"templating\": {\n    \"list\": [\n      {\n        \"current\": {\n     \
     \     \"selected\": false,\n          \"text\": \"prometheus\",\n          \"\
     value\": \"prometheus\"\n        },\n        \"hide\": 0,\n        \"includeAll\"\
@@ -250,8 +250,8 @@ data:
     \ \"prometheus\",\n        \"refresh\": 1,\n        \"regex\": \"\",\n       \
     \ \"skipUrlSync\": false,\n        \"type\": \"datasource\"\n      }\n    ]\n\
     \  },\n  \"time\": {\n    \"from\": \"now-6h\",\n    \"to\": \"now\"\n  },\n \
-    \ \"timepicker\": {},\n  \"timezone\": \"browser\",\n  \"title\": \"AI Gateway\"\
-    ,\n  \"uid\": \"ai-gateway-otel\",\n  \"version\": 1,\n  \"weekStart\": \"\"\n\
+    \ \"timepicker\": {},\n  \"timezone\": \"browser\",\n  \"title\": \"Tributary Gateway\"\
+    ,\n  \"uid\": \"tributary-gateway-otel\",\n  \"version\": 1,\n  \"weekStart\": \"\"\n\
     }"
 kind: ConfigMap
 metadata:

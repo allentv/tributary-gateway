@@ -1,6 +1,13 @@
 # Tributary Gateway
 
+[![CI](https://github.com/allentv/tributary-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/allentv/tributary-gateway/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/allentv/tributary-gateway)](https://github.com/allentv/tributary-gateway/releases)
+[![License](https://img.shields.io/github/license/allentv/tributary-gateway)](LICENSE)
+[![Docs](https://img.shields.io/badge/docs-latest-blue)](https://allentv.github.io/tributary-gateway/)
+
 A high-throughput, low-latency proxy for AI provider APIs. Your application talks to one unified endpoint; the gateway handles routing, rate limiting, cost metering, response caching, and event-driven plugin pipelines across OpenAI, Anthropic, and other providers.
+
+![Tributary Playground — chat, key management, and admin views](docs/screenshots/playground-chat.png)
 
 **Key capabilities:**
 
@@ -29,7 +36,33 @@ A Cargo workspace with six crates, each with a clear responsibility:
 | `gateway-events` | Event bus, filtered subscriptions, plugin system, webhook delivery, plugin registry |
 | `mock-provider` | Mock OpenAI-compatible provider used for benchmarking and tests |
 
-## Getting Started
+## Quick Start
+
+Get a gateway running with Docker Compose (first build compiles the image from
+source and can take 10–20 minutes on a cold cache):
+
+```bash
+git clone https://github.com/allentv/tributary-gateway.git
+cd tributary-gateway
+cp .env.example .env
+# edit .env: add provider API keys and generate a JWT secret
+#   GATEWAY_JWT_SECRET=$(openssl rand -hex 32)
+docker compose up -d
+curl http://localhost:8080/health
+```
+
+On the first run the gateway prints a one-time admin password:
+
+```bash
+docker compose logs gateway | grep -A3 '\[bootstrap\]'
+```
+
+Log in at **http://localhost:8080/ui**, create an API key, and start sending
+requests. Full walkthrough: [Getting Started](https://allentv.github.io/tributary-gateway/getting-started).
+
+Prefer binaries or Kubernetes? See [Install prebuilt artifacts](#install-prebuilt-artifacts) and the [deployment docs](https://allentv.github.io/tributary-gateway/deployment).
+
+## Getting Started (from source)
 
 ### Prerequisites
 
@@ -85,7 +118,7 @@ To get a credential:
 1. **First run only:** if the user store is empty, the gateway mints an admin account and prints it **once** on stdout:
    ```
    [bootstrap] first run — admin credentials (shown once):
-   [bootstrap]   user:     admin@tributaryproxy.com
+   [bootstrap]   user:     admin@example.com
    [bootstrap]   password: <24-char random password>
    ```
    (With Docker, read it from `docker compose logs gateway` before it scrolls away.)
@@ -96,7 +129,7 @@ To get a credential:
 
 You don't have to build from source:
 
-- **Container image:** `docker pull ghcr.io/allentv/ai-gateway` — multi-arch (amd64/arm64) image published to GHCR on every `v*` tag (`latest`, `v<version>`, and `sha-<short>` tags; see `.github/workflows/release.yml`).
+- **Container image:** `docker pull ghcr.io/allentv/tributary-gateway` — multi-arch (amd64/arm64) image published to GHCR on every `v*` tag (`latest`, `v<version>`, and `sha-<short>` tags; see `.github/workflows/release.yml`).
 - **Release binaries:** each GitHub Release ships standalone `gateway-api` binaries — `gateway-api-linux-amd64`, `gateway-api-linux-arm64`, `gateway-api-macos-amd64`, `gateway-api-macos-arm64`.
 
 ## Configuration
@@ -141,7 +174,7 @@ cache:
 telemetry:
   enabled: true
   endpoint: "http://localhost:4317"
-  service_name: "ai-gateway"
+  service_name: "tributary-gateway"
 ```
 
 ## API

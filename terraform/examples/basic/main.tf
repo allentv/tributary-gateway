@@ -68,7 +68,7 @@ resource "tributary_rate_limit" "openai" {
 # Telemetry (disabled by default)
 resource "tributary_telemetry" "main" {
   enabled      = false
-  service_name = "ai-gateway"
+  service_name = "tributary-gateway"
 }
 
 # Data source to read current config

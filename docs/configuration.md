@@ -80,7 +80,7 @@ cache:
 telemetry:
   enabled: false          # Enable OTLP export    (default: false)
   endpoint: "http://localhost:4317"   # Optional OTLP endpoint
-  service_name: "ai-gateway"          # (default: "ai-gateway")
+  service_name: "tributary-gateway"   # (default: "tributary-gateway")
 
 metering:
   enabled: false          # (default: false)
@@ -150,7 +150,7 @@ A map of provider name → `ProviderConfig`. Adding a provider here does the fol
 |----------------|-----------------|---------------|-------------|
 | `enabled`      | `bool`          | `false`       | Enable OpenTelemetry export. |
 | `endpoint`     | `string?`       | `None`        | OTLP endpoint URL (optional). |
-| `service_name` | `string`        | `"ai-gateway"`| Service name for traces and metrics. |
+| `service_name` | `string`        | `"tributary-gateway"` | Service name for traces and metrics. |
 
 ### `metering`
 

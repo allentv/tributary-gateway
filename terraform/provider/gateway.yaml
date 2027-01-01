@@ -13,7 +13,7 @@ cache:
     max_size: 10000
 telemetry:
     enabled: false
-    service_name: ai-gateway
+    service_name: tributary-gateway
 metering:
     enabled: false
 auth:

@@ -26,7 +26,7 @@ func resourceTelemetry() *schema.Resource {
 			"service_name": {
 				Type:        schema.TypeString,
 				Optional:    true,
-				Default:     "ai-gateway",
+				Default:     "tributary-gateway",
 				Description: "Service name for telemetry",
 			},
 		},
@@ -69,7 +69,7 @@ func resourceTelemetryDelete(_ context.Context, d *schema.ResourceData, meta any
 
 	telemetry := TelemetryConfig{
 		Enabled:     false,
-		ServiceName: "ai-gateway",
+		ServiceName: "tributary-gateway",
 	}
 
 	client.SetTelemetry(telemetry)
