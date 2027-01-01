@@ -28,9 +28,9 @@ Full name
 Secret name
 */}}
 {{- define "gateway.secretName" -}}
-{{- if .Values.gateway.existingSecret }}
+{{- if .Values.gateway.existingSecret -}}
 {{ .Values.gateway.existingSecret }}
-{{- else }}
+{{- else -}}
 {{ include "gateway.fullname" . }}-secrets
-{{- end }}
-{{- end }}
+{{- end -}}
+{{- end -}}
